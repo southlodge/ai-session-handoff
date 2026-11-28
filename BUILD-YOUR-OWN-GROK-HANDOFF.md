@@ -87,9 +87,9 @@ Every Grok hook command ends with `--host grok`. The flag changes four things:
 | `grok-hooks.json`              | The Grok hook entries, with a `__HANDOFF_GUARD__` placeholder for the script's path        |
 | `GROK.snippet.md`              | The recap convention, the handoff rules and the definition of done, for Grok               |
 | `install-grok.mjs`             | Copies the script, the hooks file and the rules file into `~/.grok`; dry run by default    |
-| `handoff-guard.grok.test.mjs`  | 31 tests for the Grok side                                                                 |
-| `handoff-guard.test.mjs`       | 24 tests for the Claude Code side                                                          |
-| `handoff-guard.codex.test.mjs` | 20 tests for the Codex side (run all three; they share one script)                         |
+| `handoff-guard.grok.test.mjs`  | 32 tests for the Grok side                                                                 |
+| `handoff-guard.test.mjs`       | 91 tests for the Claude Code side                                                          |
+| `handoff-guard.codex.test.mjs` | 22 tests for the Codex side (run all three; they share one script)                         |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)                       |
 
 ---
@@ -230,6 +230,10 @@ whether or not the folder is trusted.
 As in Claude Code, it ends the block with the sign-off `🛡 Southlodge.ai`, pushed right to column 80 (Codex uses 76).
 The script strips the mark before it reads the block (phase 2 of the Claude Code guide).
 
+Just before `Files:` the block carries the Where section: the lines the guard's `where --dir <folder>` command
+prints, pasted unchanged (`Where: none` for a chat that never touched git). The installer writes the guard's
+absolute path into the rule, so the model runs the installed copy.
+
 ### Phase 2: save a note (`Stop`, mode `stop`)
 
 Grok's `Stop` input has `sessionId`, `cwd`, `reason`, `stopHookActive` and `lastAssistantMessage`. The script
@@ -349,23 +353,29 @@ The trace log records the field names it received (`keys=…`), so you can see w
 
 ### Phase 7: the completion gate (`Stop`, mode `complete-check`)
 
-The gate is the same code as on Claude Code. When the recap's bar is at 100%:
+The gate is the same code as on Claude Code. It holds the Where check, at any percentage and on the first pass
+only: it blocks once when the Where section is missing, differs from git, names more than 6 folders, or says
+`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). When the recap's bar is at 100%:
 
 - on every pass, each doc named in the docs step must have really changed, according to git;
-- on the first pass only, a missing docs step or memory step blocks once with a reminder.
+- on the first pass only, a missing docs step or memory step blocks once with a reminder; when the Where check
+  also blocks on that turn, one message carries both reasons.
 
 It blocks by printing `{"decision": "block", "reason": "..."}`. Grok then keeps the turn going and gives the
 model the reason; on that round `stopHookActive` is true. Grok overrides a `Stop` gate after 8 continuations in
 one turn, so a gate that keeps blocking cannot hold a turn open for ever. Like the note writer, the gate ignores
 session-end and subagent stops.
 
-Both `Stop` entries sit in one group. Their timeouts are set explicitly (15 and 30 seconds).
+Both `Stop` entries sit in one group. Their timeouts are set explicitly (15 and 30 seconds). The recap gate of
+phase 2 stays in `stop`; the Where check is in `complete-check` on every tool, because Claude Code runs `stop` in
+the background.
 
 ### Phase 8: hardening
 
 Everything in the Claude Code checklist applies unchanged: every mode exits 0, writes are atomic, credentials
 are redacted before a note is written, the regular expressions are bounded, file names are made safe, the log
-rotates at 1 MB and `HANDOFF_GUARD_DISABLE=1` switches it all off.
+rotates at 1 MB, the folders a Where section names are screened before git runs in them, and
+`HANDOFF_GUARD_DISABLE=1` switches it all off.
 
 Grok-specific points:
 
@@ -415,7 +425,7 @@ and `PostCompact` always re-attaches the chat's own recap.
 ## 6. Testing it properly
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 75 tests
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 145 tests
 node mutate.mjs                                                                               # proves they can fail
 ```
 
@@ -453,7 +463,7 @@ a throwaway home folder and a throwaway git repo. They check:
   quotes; off Windows there is no `.cmd` and the status line is the quoted node call.
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder, checks that the unmutated copy
-passes all three test files, then applies 103 mutations one at a time (18 shared guards, four of them for the
+passes all three test files, then applies 224 mutations (121 for the Where section and its check; 18 shared guards, four of them for the
 sign-off mark; 12 Codex guards; 1 Codex hooks guard; 42 Grok guards; 3 Grok hook-file guards; and 5 Codex, 10
 Grok and 12 Claude installer guards). Each must be `KILLED` (a test failed). `SURVIVED` means no test
 noticed; `MISSING` means the code it targets has changed. The claim when tool calls finish at once is covered

@@ -30,8 +30,11 @@ function assertCodexShape(event, out) {
   }
 }
 
+const sandboxes = []; // removed when the test file exits, so a run leaves no folders behind
+process.once('exit', () => { for (const d of sandboxes) try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 3 }); } catch { /* left for the temp folder's own clean-up */ } });
 function sandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-codex-'));
+  sandboxes.push(root);
   const home = path.join(root, 'home');
   const project = path.join(root, 'project');
   fs.mkdirSync(home, { recursive: true });
@@ -56,7 +59,7 @@ function sandbox() {
 }
 
 const recap = (steps, title = 'Login rate limit: add a per-IP throttle and tests to the auth endpoint') =>
-  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nFiles:\n  src/auth.ts\n\`\`\``;
+  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nFiles:\n  src/auth.ts\n\`\`\``;
 // A Codex rollout line carrying a token_count event. The envelope is an assumption (the script searches for
 // `last_token_usage` at any depth rather than relying on it); the TokenUsage fields are from codex protocol.rs.
 const tokenLine = (total) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { total_tokens: total * 3 }, last_token_usage: { input_tokens: total - 900, cached_input_tokens: 1000, output_tokens: 900, reasoning_output_tokens: 0, total_tokens: total }, model_context_window: 272000 } } });
@@ -184,6 +187,34 @@ test('complete-check blocks a 100% recap with changed files and no docs step, bu
   assert.equal(s.run('complete-check', { session_id: 'x', cwd: s.project, last_assistant_message: null }), '', 'Codex sends null when there is no message');
 });
 
+test('where gate (Codex): a recap with no Where section is blocked once and told the ~/.codex command; the where lines pass', () => {
+  const s = sandbox();
+  // No network: gh is never asked, and a gate that expects a block must not read "cannot verify" on a busy machine.
+  const quiet = { HANDOFF_GUARD_GH_PROBE: JSON.stringify({ status: 1, stdout: '', stderr: 'gh: not logged in' }), HANDOFF_GUARD_WHERE_GATE_MS: '60000' };
+  const stop = (sid, message, active = false) => { // one turn end: the stop mode, then the gate
+    const input = { session_id: sid, cwd: s.project, stop_hook_active: active, last_assistant_message: message };
+    assert.equal(s.run('stop', input, [], quiet), '', 'the stop mode never blocks over the Where section');
+    return s.run('complete-check', input, [], quiet);
+  };
+  const bare = recap(['✓ a', '→ b']).replace('Where: none\n', '');
+  const out = JSON.parse(stop('w-1', bare));
+  assertCodexShape('Stop', out);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /^\[handoff-guard where gate\] The HANDOFF block has no Where section\./);
+  const self = path.join(s.home, '.codex', 'handoff-guard.mjs').replace(/\\/g, '/');
+  assert.ok(out.reason.includes('node ' + self + ' where --dir <folder>'), out.reason);
+  assert.equal(stop('w-1', bare, true), '', 'the Where check blocks once, never in a loop');
+  assert.equal(stop('w-2', recap(['✓ a', '→ b'])), '', 'Where: none passes when no commit is ticked');
+  // The where command run with --host codex prints lines the gate accepts; one changed line is caught.
+  const lines = s.run('where', undefined, ['--dir', s.project], quiet).trim();
+  assert.match(lines, /^Where: /);
+  const pasted = recap(['✓ a', '→ b']).replace('Where: none', lines);
+  assert.equal(stop('w-3', pasted), '', 'the where lines, pasted unchanged, pass');
+  const typed = pasted.replace(/^( {2}branch )\S+/m, '$1not-this-one');
+  assert.notEqual(typed, pasted, 'the where lines name a branch');
+  assert.match(JSON.parse(stop('w-4', typed)).reason, /differs from git\.\n {2}typed: {3}branch not-this-one/);
+});
+
 test('Codex complete-check: a read-only 100% task passes; changed files need a docs step and never a memory step', () => {
   const s = sandbox();
   const bare = recap(['✓ count the runbooks', '✓ list the five newest files']);
@@ -197,11 +228,24 @@ test('Codex complete-check: a read-only 100% task passes; changed files need a d
   assert.equal(s.run('complete-check', { session_id: 'x', cwd: s.project, last_assistant_message: recap(['✓ edit the plan', '✓ planning docs: none affected (checked docs/planning)']) }), '', 'the honest none-affected form passes too');
 });
 
+test('Codex complete-check: a 100% recap the docs rule lets through still gets the Where check', () => {
+  const s = sandbox();
+  const quiet = { HANDOFF_GUARD_GH_PROBE: JSON.stringify({ status: 1, stdout: '', stderr: 'gh: not logged in' }), HANDOFF_GUARD_WHERE_GATE_MS: '60000' };
+  const gate = (steps) => {
+    const printed = s.run('complete-check', { session_id: 'x', cwd: s.project, last_assistant_message: recap(steps).replace('Where: none\n', '') }, [], quiet);
+    return printed ? JSON.parse(printed).reason : '';
+  };
+  const noWhere = /^\[handoff-guard where gate\] The HANDOFF block has no Where section\./;
+  assert.match(gate(['✓ count the runbooks', '✓ list the five newest files']), noWhere, 'a read-only task');
+  fs.writeFileSync(path.join(s.project, 'docs', 'plan.md'), '# plan\nedited\n');
+  assert.match(gate(['✓ edit the plan', '✓ planning docs updated: docs/plan.md']), noWhere, 'a ticked docs step');
+});
+
 test('the AGENTS.snippet.md example parses: wrapped title joined, bar from the steps, sign-off in column 76', () => {
   const s = sandbox();
   const snippet = fs.readFileSync(path.join(KIT, 'AGENTS.snippet.md'), 'utf8').replace(/\r\n/g, '\n');
   const example = /Example:\n\n(```text\n[\s\S]*?\n```)/.exec(snippet)[1];
-  s.run('stop', { session_id: 'old-1', cwd: s.project, last_assistant_message: example });
+  const stopOut = s.run('stop', { session_id: 'old-1', cwd: s.project, last_assistant_message: example });
   const n = s.note('old-1');
   assert.equal(n.progress.label, 'Login rate limit: per-IP throttle, lockout tests and docs for the auth endpoint');
   assert.deepEqual([n.progress.done, n.progress.total, n.progress.pct], [2, 5, 40]);
@@ -210,6 +254,11 @@ test('the AGENTS.snippet.md example parses: wrapped title joined, bar from the s
   const last = lines[lines.length - 2]; // the line before the closing fence
   assert.ok(last.endsWith('  🛡 Southlodge.ai') && [...last].length === 76, 'the sign-off ends in column 76');
   assert.ok(!snippet.includes('\u{FE0F}'), 'the shield has no emoji variation selector');
+  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nFiles:\n/, 'the Where section sits just before Files');
+  assert.equal(stopOut, '', 'the stop mode prints nothing');
+  const gateOut = s.run('complete-check', { session_id: 'old-1', cwd: s.project, last_assistant_message: example });
+  assert.ok(!gateOut.includes('no Where section'), 'the gate reads the example\'s Where section');
+  assert.ok(snippet.includes('`node ~/.codex/handoff-guard.mjs where --dir <folder>`'), 'the snippet names this host\'s where command');
 });
 
 test('codex-hooks.json has the documented Codex shape and only names real modes', () => {

@@ -3,7 +3,8 @@
 //
 // Modes. Hook modes read the hook's JSON on stdin; every mode exits 0 and never throws.
 //   stop            Stop hook (async)      save this chat's last recap as its note
-//   complete-check  Stop hook (sync)       block a "100%" recap that skipped its docs / memory steps
+//   complete-check  Stop hook (sync)       block a "100%" recap that skipped its docs / memory steps, and (once)
+//                                          a recap whose Where section is missing or differs from git
 //   session-start   SessionStart hook      show recent notes to a new chat; after compaction, re-attach its own
 //   prompt          UserPromptSubmit hook  handed-off chat: tell the model to stop; big chat: nudge
 //   pretool         PreToolUse hook        handed-off chat: refuse tools
@@ -13,6 +14,7 @@
 //   takeover <old-session-id> --by <this-session-id> [--cwd <dir>]   run by the model
 //   resume-here <session-id> [--cwd <dir>]                           run by the model, on request
 //   notes [--cwd <dir>]                                              run by the model: other chats' notes
+//   where [--dir <folder>]...                                        run by the model: the recap's Where lines
 //   list [--cwd <dir>]                                               run by you: this folder's notes
 //
 // Host. `--host codex` or `--host grok` (anywhere on the command line, or HANDOFF_GUARD_HOST) keeps everything
@@ -28,6 +30,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 if (process.env.HANDOFF_GUARD_DISABLE) process.exit(0);
 
@@ -343,7 +346,10 @@ function stop(input) {
   if (GROK && toolRan && !data.stop_hook_active && !hasHandoff(text)) {
     trace(`stop-gate BLOCK sid=${String(data.session_id).slice(0, 8)}`);
     out({ decision: 'block', reason: 'This turn ran tools but the reply has no HANDOFF recap — end it with the HANDOFF recap block from rules/chat-handoff.md so a fresh chat can continue.' });
+    return;
   }
+  // The Where check is not here: Claude Code runs this mode in the background, where a block is never seen. It runs in
+  // complete-check, which every host runs and waits for.
 }
 
 // A docs step names a docs noun, an action verb, and a doc file (or says "none affected"); a memory step names
@@ -405,8 +411,21 @@ const sameFile = (named, changed) => {
 function completeCheck(input) {
   const data = inputOf(input);
   if (!turnEnded(data)) return;
-  const p = parseProgress(data.last_assistant_message);
-  if (!p || p.pct < 100) return;
+  const recap = String(data.last_assistant_message || '');
+  const p = parseProgress(recap);
+  // The Where check reads every reply with a HANDOFF block, at any percentage, and blocks once (never on the re-issue).
+  // It lives in this mode, not in `stop`, because every host waits for this one (Claude Code runs `stop` in the
+  // background). Its reason rides along with any other block this turn, and blocks alone when nothing else does.
+  const whereIssue = data.stop_hook_active || !hasHandoff(recap) ? null : whereIssueOf(recap, p || {});
+  const whereText = whereIssue ? whereReason(whereIssue) : '';
+  const block = (reason) => out({ decision: 'block', reason: whereText ? `${reason}\n\n${whereText}` : reason });
+  const whereOnly = () => {
+    if (!whereIssue) return;
+    trace(`complete-check WHERE ${whereIssue.kind} sid=${String(data.session_id).slice(0, 8)}`);
+    out({ decision: 'block', reason: whereText });
+  };
+  whereHung.clear(); // a folder that missed the Where check's short limit is still asked about a ticked commit, on its own longer limit
+  if (!p || p.pct < 100) return whereOnly();
   const cwd = data.cwd || process.cwd();
   const doneSteps = (p.steps || []).filter((s) => s.state === 'done');
   const docsStep = doneSteps.find((s) => isDocsStep(s.text));
@@ -416,30 +435,364 @@ function completeCheck(input) {
   const shas = doneSteps.flatMap((s) => [...s.text.matchAll(/\bcommit(?:ted)?\s+([0-9a-f]{7,40})\b/gi)].map((m) => m[1]));
   if (docsStep && !/none affected/i.test(stripParen(docsStep.text))) {
     const named = stripParen(docsStep.text).match(/[\p{L}\p{N}_./\\-]{1,256}\.(?:md|mdx|txt)/giu) || [];
-    const changed = changedFiles(cwd, shas);
+    // A ticked commit found in a folder the Where section names counts too, so the check also runs for a chat whose own
+    // folder is no checkout. With nothing git can read, it cannot verify and does not block.
+    const here = changedFiles(cwd, shas), there = named.length ? whereChangedBy(data.last_assistant_message, shas) : null;
+    const changed = here || there ? new Set([...(here || []), ...(there || [])]) : null;
     const unchanged = changed ? named.filter((f) => ![...changed].some((c) => sameFile(f, c))) : [];
     if (unchanged.length) {
       trace(`complete-check BLOCK unchanged=${unchanged.join(',')}`);
-      out({ decision: 'block', reason: `[handoff-guard] The docs step names ${unchanged.join(', ')}, but git shows no change to ${unchanged.length === 1 ? 'it' : 'them'}. Edit ${unchanged.length === 1 ? 'it' : 'them'}, tick the commit that changed ${unchanged.length === 1 ? 'it' : 'them'} as a step (\`✓ committed <sha>\`), or change the step to \`✓ planning docs: none affected (checked <what>)\` if that is true. Then re-issue the HANDOFF block.` });
+      block(`[handoff-guard] The docs step names ${unchanged.join(', ')}, but git shows no change to ${unchanged.length === 1 ? 'it' : 'them'}. Edit ${unchanged.length === 1 ? 'it' : 'them'}, tick the commit that changed ${unchanged.length === 1 ? 'it' : 'them'} as a step (\`✓ committed <sha>\`), or change the step to \`✓ planning docs: none affected (checked <what>)\` if that is true. Then re-issue the HANDOFF block.`);
       return;
     }
   }
-  if (data.stop_hook_active) return; // the wording nudge below fires once, never in a loop
+  if (data.stop_hook_active) return; // the wording nudge below fires once, never in a loop (the Where check is pass 1 only too)
   if (CODEX) { // Codex keeps no memory store, and a read-only task leaves nothing a plan could reflect (live 2026-11-01: asked for both steps, it invented a file to tick them)
-    if (docsStep) return;
+    if (docsStep) return whereOnly();
     const since = dirtyAtStart(cwd, data.session_id); // files already changed when this chat began are not its work
     const changed = changedFiles(cwd, shas, since);
-    if (changed !== null && changed.size === 0) return; // git shows no change since the chat began: nothing to document
+    if (changed !== null && changed.size === 0) return whereOnly(); // git shows no change since the chat began: nothing to document
     trace(`complete-check BLOCK missing=docs changed=${changed ? changed.size : '-'} ignored=${since.size}`);
-    out({ decision: 'block', reason: '[handoff-guard] The recap says this task is 100% done and git shows ' + (since.size ? 'files changed since this chat began' : 'changed files') + ', but its Steps list has no "planning docs" step. If a plan, status file or runbook tracks this work, update it and re-issue the full HANDOFF block with `✓ planning docs updated: <file.md>`; otherwise use `✓ planning docs: none affected (checked <what>)`. Never tick a docs step without editing the doc it names, and never create a document just to tick it.' });
+    block('[handoff-guard] The recap says this task is 100% done and git shows ' + (since.size ? 'files changed since this chat began' : 'changed files') + ', but its Steps list has no "planning docs" step. If a plan, status file or runbook tracks this work, update it and re-issue the full HANDOFF block with `✓ planning docs updated: <file.md>`; otherwise use `✓ planning docs: none affected (checked <what>)`. Never tick a docs step without editing the doc it names, and never create a document just to tick it.');
     return;
   }
-  if (docsStep && memoryStep) return;
+  if (docsStep && memoryStep) return whereOnly();
   trace(`complete-check BLOCK missing=${docsStep ? '' : 'docs '}${memoryStep ? '' : 'memory'}`);
-  out({
-    decision: 'block',
-    reason: `[handoff-guard] The recap says this task is 100% done but its Steps list has no ${docsStep ? '' : '"planning docs updated" step'}${!docsStep && !memoryStep ? ' and no ' : ''}${memoryStep ? '' : '"memory updated" step'}. Update the documents that track this work (plan, status file, runbook) and memory if something non-obvious was learned, then re-issue the full HANDOFF block with \`✓ planning docs updated: <file.md>\` (or \`✓ planning docs: none affected (checked <what>)\` when true) and \`✓ memory updated\`. Never tick a docs step without editing the docs.`,
+  block(
+    `[handoff-guard] The recap says this task is 100% done but its Steps list has no ${docsStep ? '' : '"planning docs updated" step'}${!docsStep && !memoryStep ? ' and no ' : ''}${memoryStep ? '' : '"memory updated" step'}. Update the documents that track this work (plan, status file, runbook) and memory if something non-obvious was learned, then re-issue the full HANDOFF block with \`✓ planning docs updated: <file.md>\` (or \`✓ planning docs: none affected (checked <what>)\` when true) and \`✓ memory updated\`. Never tick a docs step without editing the docs.`,
+  );
+}
+
+// ---- where: which repo, folder, branch and commit a chat worked in ---------------------------------------------
+// The model runs `where --dir <folder>` and pastes its lines; complete-check re-derives them from git and blocks once when
+// the typed lines differ. Nothing here asks the network except the `where` command itself.
+function handoffBlockLines(recap) {
+  const lines = String(recap || '').split('\n');
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) if (/^[ \t]*HANDOFF[ \t]*\r?$/.test(lines[i])) start = i;
+  if (start < 0) return null;
+  const out = [];
+  for (let i = start + 1; i < lines.length; i++) { if (/^[ \t]*```/.test(lines[i])) break; out.push(lines[i].replace(/\r$/, '')); }
+  return out;
+}
+function resolveExeOnPath(name) {
+  const exts = process.platform === 'win32' ? ['.exe', '.com'] : ['']; // real executables only, never a shell shim
+  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const cand = path.join(dir, `${name}${ext}`);
+      try { if (fs.statSync(cand).isFile()) return cand; } catch { /* not here */ }
+    }
+  }
+  return null;
+}
+const WHERE_MAX_COLS = 76; // Codex's reply pane wraps just under 80 columns (its sign-off sits at column 76)
+const WHERE_MAX_FOLDERS = 6;
+const WHERE_SHA_LEN = 10; // a fixed length, so the line stays the same when a repo grows an ambiguous prefix
+const WHERE_NET_MS = 30000;
+// How long one local git step may take. The end-of-chat check sits under the hook's 30-second limit, so it stays short, and a miss
+// there means "cannot verify". The printing command has no hook over it and a chat is waiting for its answer, so it waits longer:
+// under deliberate load, 9 of 192 runs gave up at 4 seconds and printed nothing. A hung folder still costs one wait (whereHung).
+const WHERE_GATE_MS = (() => { const v = Number(process.env.HANDOFF_GUARD_WHERE_GATE_MS); return Number.isFinite(v) && v > 0 ? v : 4000; })(); // a test seam; whatever can set it can already set HANDOFF_GUARD_DISABLE, so it is no new way to turn the check off
+const WHERE_PRINT_MS = 15000;
+const WHERE_LOOKUP_MS = Math.max(8000, WHERE_GATE_MS); // "is this commit here?", with a longer limit; a different question from "what does this folder say"
+let whereLocalMs = WHERE_GATE_MS;
+const WHERE_NET_FLAGS = ['-c', 'protocol.ext.allow=never', '-c', `core.hooksPath=${os.devNull}`]; // when `where` asks GitHub, a folder's settings could name a remote program, or hooks that run as its copy of the branch changes
+function whereGitEnv() { // a git hook sets these; left in, every folder would report the hook's repo
+  const env = { ...process.env };
+  env.GIT_NO_LAZY_FETCH = '1'; // a partial clone would go to the network for a missing commit, running what its config names
+  for (const k of Object.keys(env)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/i.test(k)) delete env[k];
+  return env;
+}
+// git follows pointers and settings kept INSIDE a folder before it runs any command there, and it walks up through the folders
+// above to find them. A folder a reply names could point it at a network path, which would send this machine's sign-in to the
+// host that path names (tested against a share on the same machine only). So all of that is read first, here, and the
+// folder is refused if any of it names a network path or pulls in settings or objects from elsewhere.
+// The whole text is judged, not only its start: git lets a path setting begin with %(prefix)/ or :(optional), and a setting that
+// names a program can sit in quote marks (all three tested with git 2.52) or have a word first. So a share is
+// //host, \\host or /\host anywhere along the text, or Windows' internal \??\UNC\host with either slash. Two slashes together are
+// let through only as the // of an address, straight after `scheme:`; a file: address is then read the way git reads it.
+const whereNetPath = (text) => {
+  const t = String(text);
+  if (/[\\/]\?\?[\\/]/.test(t)) return true;
+  for (const run of t.matchAll(/[\\/]{2,}/g)) {
+    const scheme = /([A-Za-z0-9+.-]+):$/.exec(t.slice(0, run.index))?.[1];
+    if (!scheme) return true;
+    if (/^file$/i.test(scheme)) { // what follows goes to Windows once git has decoded any %xx (tested with git 2.52): file://host/x, file:////host/x, file://///host/x and file:///%2Fhost/x reach a share; file:///C:/x, file://C:/x and file:///x stay here
+      const rest = t.slice(run.index + 2).replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      if (!/^(?:[\\/]?[A-Za-z]:|[\\/](?![\\/]))/.test(rest)) return true;
+    }
+  }
+  return false;
+};
+function whereHopText(file) { // a file's text; '' when there is none; null when it cannot be read, which refuses the folder
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { return ['ENOENT', 'ENOTDIR', 'EISDIR'].includes(e.code) ? '' : null; }
+}
+// The screen's own git call must not look for a repository. Started inside a checkout, `git config --file` reads that checkout's settings, or follows its .git pointer, before it reads the named file (measured: started in a checkout with unreadable settings the plain call exits 128, and in one whose settings name a share it opens that share). A GIT_DIR that can never be a repository, because it lies below a regular file, stops that search whatever folder the guard was started in.
+const WHERE_NO_REPO = path.join(fileURLToPath(import.meta.url), 'no-repo');
+function whereSettingsAllowed(file) { // git's own reader, so quoting and line continuation cannot hide a value
+  const text = whereHopText(file);
+  if (!text) return text === '';
+  // The long limit in every mode: a miss here is a refusal, which at the end of a chat sends it back, so it must not happen just because the machine is busy.
+  const r = spawnSync('git', ['config', '--file', file, '--no-includes', '--null', '--list'], { encoding: 'utf8', timeout: WHERE_PRINT_MS, windowsHide: true, env: { ...whereGitEnv(), GIT_DIR: WHERE_NO_REPO } });
+  return r.status === 0 && r.stdout.split('\0').every((item) => {
+    const nl = item.indexOf('\n');
+    return !/^include(if)?\./i.test(nl < 0 ? item : item.slice(0, nl)) && !(nl >= 0 && whereNetPath(item.slice(nl + 1)));
   });
+}
+function whereGitDirAllowed(gitDir) {
+  const pointer = whereHopText(path.join(gitDir, 'commondir'));
+  if (pointer === null || whereNetPath(pointer)) return false;
+  const common = pointer.trim() ? path.resolve(gitDir, pointer.trim()) : gitDir;
+  if (whereHopText(path.join(common, 'objects', 'info', 'alternates'))?.trim() !== '') return false; // another repo's objects could also vouch for a ticked commit
+  return [gitDir, common].every((d) => whereSettingsAllowed(path.join(d, 'config')) && whereSettingsAllowed(path.join(d, 'config.worktree')));
+}
+function whereHopsAllowed(folder) {
+  try {
+    for (let d = path.resolve(folder), up; ; d = up) {
+      if (fs.existsSync(path.join(d, 'HEAD')) && !whereGitDirAllowed(d)) return false; // this level may itself be a repository's own folder
+      const marker = path.join(d, '.git');
+      const found = fs.statSync(marker, { throwIfNoEntry: false });
+      if (found) {
+        let gitDir = marker;
+        if (!found.isDirectory()) {
+          const text = whereHopText(marker);
+          const target = /^gitdir:\s*(.+?)\s*$/m.exec(text || '')?.[1];
+          if (text === null || (target && whereNetPath(target))) return false;
+          if (target) gitDir = path.resolve(d, target);
+        }
+        if (!whereGitDirAllowed(gitDir)) return false;
+      }
+      up = path.dirname(d);
+      if (up === d) return true;
+    }
+  } catch { return false; }
+}
+const whereHung = new Set(); // a folder that timed out once is not asked again in this run, so it costs one wait, not one per command
+const whereHopMemo = new Map();
+// `-C`, never the cwd option: on Windows a bare `git` is looked up in the cwd option's folder first, unless
+// NoDefaultCurrentDirectoryInExePath is set in the guard's own process, which it may not be, so a git.exe
+// planted in a folder a reply names would run. The monitor stays off because `diff-tree` reads the index, and reading the index
+// runs the program named by core.fsmonitor in that folder's own settings (tested on git 2.52.0.windows.1; the other commands here
+// do not). A bare repository's settings are read as soon as git finds it, so that discovery is off too. Long paths stay on
+// because without them a long folder with a long branch name makes git answer "no such ref", which would print as "no branch"
+// (tested on git 2.52.0.windows.1, folders of 208 and 230 characters, a 60-character branch).
+function whereGit(folder, args, timeout = whereLocalMs) {
+  if (whereHung.has(folder)) return { ok: false, status: null, out: '', timedOut: true };
+  if (!whereHopMemo.has(folder)) whereHopMemo.set(folder, whereHopsAllowed(folder));
+  if (!whereHopMemo.get(folder)) return { ok: false, status: null, out: '', timedOut: false };
+  const r = spawnSync('git', ['-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false', '-c', 'safe.bareRepository=explicit', '-C', folder, ...args], { encoding: 'utf8', timeout, windowsHide: true, env: whereGitEnv() });
+  const timedOut = r.error?.code === 'ETIMEDOUT';
+  if (timedOut) whereHung.add(folder);
+  return { ok: r.status === 0, status: r.status, out: String(r.stdout || '').trim(), timedOut };
+}
+// A plain local absolute path only. A UNC or device path would send this machine's credentials to whatever host it names.
+function whereFolderAllowed(folder) {
+  if (typeof folder !== 'string' || !folder || folder.length > 400) return false;
+  if (/[\x00-\x1f"<>|?*]/.test(folder)) return false;
+  if (/^[\\/]{2}/.test(folder)) return false;
+  return path.isAbsolute(folder);
+}
+// The facts of one checkout, from the refs on this machine (no network). null = not a checkout, or the safety screen could
+// not finish reading its settings in time, which counts as refused; { unknown } = git did not answer in time or could not
+// read HEAD, which the gate treats as "cannot verify", never as a difference. "In time" is WHERE_GATE_MS at the gate and
+// WHERE_PRINT_MS in the printing command.
+function whereFacts(dir) {
+  let timedOut = false;
+  const g = (args) => { const r = whereGit(dir, args); timedOut ||= r.timedOut; return r; };
+  const top = g(['rev-parse', '--show-toplevel']);
+  if (!top.ok || !top.out) return timedOut ? { unknown: true } : null;
+  const common = g(['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const repo = path.basename((common.ok ? common.out : top.out).replace(/[\\/]+$/, '').replace(/[\\/]?\.git$/, ''));
+  const sym = g(['symbolic-ref', '-q', 'HEAD']); // 1 means detached; any other failure (128 on git 2.52) means git could not read it, which must not print as "no branch"
+  if (!sym.ok && sym.status !== 1) return { unknown: true };
+  const branch = sym.out.replace(/^refs\/heads\//, ''); // not --short: a tag with the branch's name would make that print heads/<name>
+  const commit = g(['rev-parse', '-q', '--verify', 'HEAD']).out.slice(0, WHERE_SHA_LEN);
+  // "On GitHub" = a remote branch of the SAME NAME contains the commit. Ahead/behind is not enough: a branch made from
+  // origin/main tracks origin/main, so a docs branch can show "ahead 1, behind 1" with none of its work on GitHub.
+  const remote = branch ? `refs/remotes/origin/${branch}` : '';
+  const onGitHub = Boolean(commit && remote) && g(['merge-base', '--is-ancestor', 'HEAD', remote]).ok;
+  return timedOut ? { unknown: true } : { repo, folder: top.out, branch, commit, onGitHub };
+}
+// A line past the cap carries on, indented four spaces, after the last `/` that fits. Nothing is shortened: the gate needs the
+// whole folder to re-derive the lines, and both sides wrap the same way.
+function whereWrap(line) {
+  const out = [];
+  let chars = [...line];
+  while (chars.length > WHERE_MAX_COLS) {
+    const slash = chars.slice(0, WHERE_MAX_COLS).lastIndexOf('/') + 1;
+    let cut = slash > 8 ? slash : WHERE_MAX_COLS;
+    while (cut > 8 && chars[cut - 1] === ' ') cut--; // the gate reads a line with its end trimmed, so a wrapped line must not end in a space
+    out.push(chars.slice(0, cut).join(''));
+    chars = [...'    ', ...chars.slice(cut)];
+  }
+  out.push(chars.join(''));
+  return out;
+}
+function whereLines(f, pullRequest = '') {
+  const state = !f.branch ? 'no branch to check on GitHub' : f.onGitHub ? 'on GitHub' : 'not on GitHub yet';
+  return [
+    ...whereWrap(`Where: repo ${f.repo}, folder ${f.folder}`),
+    ...whereWrap(f.branch ? `  branch ${f.branch}` : '  no branch (detached)'),
+    f.commit ? `  last commit ${f.commit}, ${state}${pullRequest ? ` · pull request: ${pullRequest}` : ''}` : '  no commits yet',
+  ];
+}
+// Read from the HANDOFF block only, and not by position (where the section sits is up to the rule file). undefined =
+// no HANDOFF block, so there is nothing to read.
+function whereSectionOf(recap) {
+  const block = handoffBlockLines(recap);
+  if (!block) return undefined;
+  const indent = String(recap).split('\n').filter((l) => /^[ \t]*HANDOFF[ \t]*\r?$/.test(l)).pop().match(/^[ \t]*/)[0]; // a block indented in a list keeps its lines' own shape
+  const section = { none: false, entries: [] };
+  let cur = null;
+  for (const raw of block) {
+    const line = (raw.startsWith(indent) ? raw.slice(indent.length) : raw).trimEnd();
+    if (/^Where:/.test(line)) {
+      cur = null;
+      if (/^Where:[ \t]*none$/i.test(line)) section.none = true;
+      else { cur = { lines: [line] }; section.entries.push(cur); }
+    } else if (cur && /^[ \t]+\S/.test(line)) cur.lines.push(line);
+    else cur = null;
+  }
+  return section;
+}
+function whereFolderOf(entry) {
+  let first = entry.lines[0];
+  for (let i = 1; i < entry.lines.length && entry.lines[i].startsWith('    '); i++) first += entry.lines[i].slice(4);
+  return /^Where: .*?, folder ((?:[A-Za-z]:)?[\\/].*)$/.exec(first)?.[1]?.trim() || ''; // an absolute path starts here, so a repo named "a, folder b" cannot move the start
+}
+const withoutPullRequest = (line) => line.replace(/ · pull request: .*$/, ''); // the hook never asks GitHub, so it never compares this
+function whereIssueOf(recap, p) {
+  const section = whereSectionOf(recap);
+  if (!section) return null;
+  if (!section.entries.length) {
+    if (!section.none) return { kind: 'missing' };
+    return tickedShas(recap, (p.steps || []).filter((s) => s.state === 'done')).length ? { kind: 'none-with-commit' } : null;
+  }
+  if (section.entries.length > WHERE_MAX_FOLDERS) return { kind: 'many' };
+  for (const entry of section.entries) {
+    const folder = whereFolderOf(entry);
+    const facts = whereFolderAllowed(folder) ? whereFacts(folder) : null;
+    if (facts?.unknown) continue;
+    const typed = entry.lines.map((l) => (l.startsWith('  last commit ') ? withoutPullRequest(l) : l)); // that line is the only one git's lines ever add it to
+    if (!facts) return { kind: 'different', typed: typed[0], want: 'that folder is not a git checkout this guard may read' };
+    const want = whereLines(facts);
+    const at = want.findIndex((l, i) => l !== typed[i]);
+    if (at >= 0) return { kind: 'different', typed: typed[at] ?? '(no line)', want: want[at] };
+    if (typed.length > want.length) return { kind: 'different', typed: typed[want.length], want: '(no line)' };
+  }
+  return null;
+}
+const WHERE_NOTICE = { missing: 'is missing', different: 'differs from git', many: 'names too many folders', 'none-with-commit': 'says none, but the recap ticks a commit' };
+function whereReason(issue) {
+  const how = 'Run `node ' + SELF + ' where --dir <folder>` (repeat --dir per folder) and paste its lines into the HANDOFF block unchanged. A chat that never touched git writes `Where: none`.';
+  const head = '[handoff-guard where gate] ';
+  if (issue.kind === 'missing') return `${head}The HANDOFF block has no Where section. ${how}`;
+  if (issue.kind === 'many') return `${head}The Where section names more than ${WHERE_MAX_FOLDERS} folders. Name only the folders this chat worked in. ${how}`;
+  if (issue.kind === 'none-with-commit') return `${head}The Where section says none, but the recap ticks a commit. ${how}`;
+  return `${head}The Where section differs from git.\n  typed: ${scrub(String(issue.typed)).slice(0, 200)}\n  git:   ${scrub(String(issue.want)).slice(0, 200)}\n${how}`;
+}
+// The checkouts a recap names, for the commit search. One that is refused or not a checkout simply adds nothing.
+function whereCheckouts(recap) {
+  const folders = (whereSectionOf(recap)?.entries || []).slice(0, WHERE_MAX_FOLDERS).map(whereFolderOf).filter(whereFolderAllowed);
+  return folders.filter((folder) => whereGit(folder, ['rev-parse', '--is-inside-work-tree'], WHERE_LOOKUP_MS).out === 'true');
+}
+// CLI only, never a hook: asks GitHub about this one branch. A whole-repo fetch would cost seconds on every reply.
+// Settings that make ls-remote or fetch run a program: the ssh and git:// commands, the password prompt, a credential helper,
+// the program the other end runs (which, for an address on this machine, runs here) and a remote helper. Flags cannot turn
+// these off without breaking the user's own, so the folder's own settings files (scopes local and worktree) must set none of
+// them. The user's own settings (global, system) are theirs to trust. An address written helper::rest also names a remote helper.
+const WHERE_NET_PROGRAMS = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\..*helper|remote\\..*\\.(uploadpack|vcs))$';
+function whereNetProgramsSet(folder, urls) {
+  if (urls.some((url) => /^[A-Za-z0-9+.-]+::/.test(url))) return true;
+  const r = whereGit(folder, ['config', '--show-scope', '--name-only', '--get-regexp', WHERE_NET_PROGRAMS]);
+  if (r.status === 1) return false; // none set anywhere
+  return !r.ok || r.out.split(/\r?\n/).some((line) => /^(local|worktree)\t/.test(line)); // a failed read counts as set
+}
+// '' when the copy of the branch is fresh, otherwise what to say about it.
+function whereRefresh(folder, branch) {
+  const ref = `refs/heads/${branch}`, tracking = `refs/remotes/origin/${branch}`;
+  const urls = whereGit(folder, ['remote', 'get-url', '--all', 'origin']); // the addresses git would really use, after any url.<base>.insteadOf alias from any settings file (tested: this prints the rewritten address and touches no network)
+  if (!urls.ok || urls.out.split(/\r?\n/).some(whereNetPath)) return `could not reach GitHub from ${folder}`;
+  if (whereNetProgramsSet(folder, urls.out.split(/\r?\n/))) return `did not ask GitHub from ${folder}: its own settings name a program a network step would run`;
+  const ls = whereGit(folder, [...WHERE_NET_FLAGS, 'ls-remote', '--exit-code', '--heads', 'origin', ref], WHERE_NET_MS);
+  if (ls.status === 2) { whereGit(folder, [...WHERE_NET_FLAGS, 'update-ref', '-d', tracking]); return ''; } // gone from GitHub: the old copy must not read as "on GitHub"
+  const fetched = ls.ok && whereGit(folder, [...WHERE_NET_FLAGS, 'fetch', '--no-tags', '--no-auto-gc', '--no-recurse-submodules', 'origin', `+${ref}:${tracking}`], WHERE_NET_MS).ok;
+  return fetched ? '' : `could not reach GitHub from ${folder}`;
+}
+// CLI only: the pull-request clause (optional). '' leaves the clause off when gh cannot say. HANDOFF_GUARD_GH_PROBE
+// is the test seam (no network in tests); the clause is never compared, so the seam cannot get past a gate.
+function pullRequestOf(folder, branch) {
+  if (/^(main|master)$/.test(branch)) return ''; // a default branch has no pull request of its own
+  if (branch.startsWith('-')) return ''; // gh would read such a name as one of its own switches (--web opens a browser), so gh is not asked
+  const probe = parseJson(process.env.HANDOFF_GUARD_GH_PROBE || '');
+  const gh = probe ? '' : resolveExeOnPath('gh'); // an absolute path, so the cwd below cannot supply the program
+  if (!probe && !gh) return '';
+  const r = probe || spawnSync(gh, ['pr', 'view', branch, '--json', 'number,state'], { cwd: folder, encoding: 'utf8', timeout: WHERE_NET_MS, windowsHide: true });
+  if (r.status === 0) {
+    const pr = parseJson(String(r.stdout || ''));
+    return Number.isInteger(pr?.number) ? `#${pr.number} ${String(pr.state || '').toLowerCase().slice(0, 12)}`.trim() : '';
+  }
+  return /no pull requests? found/i.test(String(r.stderr || '')) ? 'none yet' : '';
+}
+// True when a folder sits in or under something git would treat as its own: a .git entry, or a git folder itself (HEAD beside
+// objects). Only ever asked about the chat's own working folder (see whereMode), never about a folder a reply names.
+function whereInsideGit(folder) {
+  for (let d = path.resolve(folder); ; ) {
+    if (fs.existsSync(path.join(d, '.git')) || (fs.existsSync(path.join(d, 'HEAD')) && fs.existsSync(path.join(d, 'objects')))) return true;
+    const above = path.dirname(d);
+    if (above === d) return false;
+    d = above;
+  }
+}
+function whereMode(rest) {
+  whereLocalMs = WHERE_PRINT_MS;
+  const dirs = [];
+  // Only `--dir <folder>` pairs are read. `--dir=x`, a bare folder, `-d x` and `--dirs x` would otherwise be passed over in silence, so the command would print "none", or another checkout's lines, with exit 0.
+  const bad = rest.length % 2 || rest.some((arg, i) => (i % 2 ? !arg : arg !== '--dir'));
+  for (let i = 0; !bad && i < rest.length; i += 2) dirs.push(path.resolve(rest[i + 1]));
+  const named = dirs.length > 0;
+  if (bad) { process.stderr.write('handoff-guard where: usage: where [--dir <folder>]... (nothing else is read); nothing printed\n'); process.exitCode = 2; return; }
+  if (!dirs.length) dirs.push(process.cwd());
+  const say = (text) => process.stderr.write(`handoff-guard where: ${text}\n`);
+  const seen = new Set(), lines = [];
+  let left = false; // a folder is not in the output (a named one, or the chat's own when it sits in a git folder): never print none for it, and let the exit code say so
+  for (const dir of dirs) {
+    const facts = whereFolderAllowed(dir) ? whereFacts(dir) : null;
+    if (facts?.unknown) { say(`git could not answer for ${dir}; nothing printed for it`); left = true; continue; }
+    // `named ||` comes first, so the walk only runs when no --dir was given: `dir` is then always the chat's own working folder
+    if (!facts?.folder) { say(`skipped ${dir}: not a local git checkout this guard may read`); left ||= named || whereInsideGit(dir); continue; }
+    if (seen.has(facts.folder)) continue;
+    if (seen.size >= WHERE_MAX_FOLDERS) { say(`skipped ${dir}: ${WHERE_MAX_FOLDERS} folders is the most a hand-off names`); left = true; continue; }
+    seen.add(facts.folder);
+    const stale = facts.branch ? whereRefresh(facts.folder, facts.branch) : '';
+    if (stale) say(`${stale}; used the last known copy`);
+    const fresh = whereFacts(facts.folder);
+    lines.push(...whereLines(fresh?.folder ? fresh : facts, facts.branch ? pullRequestOf(facts.folder, facts.branch) : ''));
+  }
+  if (!lines.length && !left) lines.push('Where: none');
+  if (lines.length) process.stdout.write(`${lines.join('\n')}\n`);
+  if (left) process.exitCode = 1;
+}
+// The commit shas a recap ticks: any sha in a done step that says "committed", and in a `✓ committed` line above the
+// Steps line. Used by the Where check: `Where: none` cannot stand beside a ticked commit.
+const SHA = /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/gi;
+function tickedShas(recap, doneSteps) {
+  const ticked = [];
+  for (const s of doneSteps) if (/\bcommitted\b/i.test(s.text)) ticked.push(...(s.text.match(SHA) || []));
+  for (const line of recap.split('\n')) if (!/^\s*Steps:/i.test(line) && /✓\s*committed\b/i.test(line)) ticked.push(...(line.match(SHA) || []));
+  return ticked;
+}
+// A commit ticked in the recap is also looked for in the folders its Where section names, so a commit made in another
+// checkout still counts for the docs check. Only commit records are read there: `git show` can check a signature, which
+// runs a program the folder's own settings name, and diff-tree never does. null: no named folder holds a ticked commit.
+function whereChangedBy(recap, shas) {
+  let files = null;
+  if (!shas.length) return files;
+  for (const folder of whereCheckouts(recap)) for (const sha of shas) {
+    const r = whereGit(folder, ['diff-tree', '--cc', '--no-commit-id', '--name-only', '-r', '--root', sha], WHERE_LOOKUP_MS);
+    if (r.ok) { files ||= new Set(); for (const f of r.out.split('\n').map((s) => s.trim()).filter(Boolean)) files.add(f); }
+  }
+  return files;
 }
 
 // Notes are untrusted text (a chat may have summarised a hostile file). Wrap them in data markers and remove any
@@ -682,10 +1035,13 @@ function list(args) {
   }).join('\n')}\n`);
 }
 
-try {
+// HANDOFF_GUARD_IMPORT=1 lets the tests import the functions below without running a mode. A hook never sets it, and
+// whatever could set it could already set HANDOFF_GUARD_DISABLE, so it is no new way to turn the guard off.
+export { whereWrap, whereFolderAllowed, whereHopsAllowed, whereGit, WHERE_GATE_MS, WHERE_PRINT_MS, WHERE_LOOKUP_MS };
+if (process.env.HANDOFF_GUARD_IMPORT !== '1') try {
   const [mode, ...rest] = ARGS;
   const modes = { stop, 'complete-check': completeCheck, 'session-start': sessionStart, prompt, pretool, posttool, compacted, statusline };
-  const commands = { takeover, 'resume-here': resumeHere, notes, list };
+  const commands = { takeover, 'resume-here': resumeHere, notes, list, where: whereMode };
   if (commands[mode]) commands[mode](rest);
   else if (modes[mode]) modes[mode](readStdin(), rest);
   else process.stderr.write(`usage: handoff-guard.mjs <${[...Object.keys(modes), ...Object.keys(commands)].join('|')}> [--host codex|grok]\n`);

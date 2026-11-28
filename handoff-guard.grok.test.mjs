@@ -14,8 +14,11 @@ const SCRIPT = path.join(KIT, 'handoff-guard.mjs');
 const INSTALLER = path.join(KIT, 'install-grok.mjs');
 const SNAKE = { SessionStart: 'session_start', PreToolUse: 'pre_tool_use', PostToolUse: 'post_tool_use', PostToolUseFailure: 'post_tool_use_failure', PostCompact: 'post_compact', Stop: 'stop' };
 
+const sandboxes = []; // removed when the test file exits, so a run leaves no folders behind
+process.once('exit', () => { for (const d of sandboxes) try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 3 }); } catch { /* left for the temp folder's own clean-up */ } });
 function sandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-grok-'));
+  sandboxes.push(root);
   const home = path.join(root, 'home');
   const project = path.join(root, 'project');
   fs.mkdirSync(home, { recursive: true });
@@ -49,7 +52,7 @@ function sandbox() {
 }
 
 const recap = (steps, title = 'Login rate limit: add a per-IP throttle and tests to the auth endpoint') =>
-  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nFiles:\n  src/auth.ts\n\`\`\``;
+  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nFiles:\n  src/auth.ts\n\`\`\``;
 const stopEvent = (s, sid, message, extra = {}) => s.ev('Stop', { sessionId: sid, reason: 'end_turn', stopHookActive: false, lastAssistantMessage: message, backgroundTasks: [], sessionCrons: [], ...extra });
 const toolEvent = (s, sid, toolName = 'read_file', toolInput = { path: 'README.md' }, event = 'PostToolUse') => s.ev(event, { sessionId: sid, toolName, toolInput, toolUseId: 'call-1', toolResult: 'ok' });
 const contextOf = (out) => {
@@ -267,7 +270,7 @@ test('the GROK.snippet.md example parses within 80 columns, and the snippet name
   const s = sandbox();
   const snippet = fs.readFileSync(path.join(KIT, 'GROK.snippet.md'), 'utf8').replace(/\r\n/g, '\n');
   const example = /Example:\n\n(```text\n[\s\S]*?\n```)/.exec(snippet)[1];
-  s.run('stop', stopEvent(s, 'old-1', example));
+  const stopOut = s.run('stop', stopEvent(s, 'old-1', example));
   const n = s.note('old-1');
   assert.equal(n.progress.label, 'Login rate limit: per-IP throttle, lockout tests and docs for the auth endpoint');
   assert.deepEqual([n.progress.done, n.progress.total, n.progress.pct], [2, 5, 40]);
@@ -278,6 +281,11 @@ test('the GROK.snippet.md example parses within 80 columns, and the snippet name
   assert.ok(!snippet.includes('\u{FE0F}'), 'the shield has no emoji variation selector');
   assert.ok(snippet.includes('`node "__HANDOFF_GUARD__" notes --cwd "<the current folder>" --host grok`'));
   assert.match(snippet, /scheduler_delete/);
+  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nFiles:\n/, 'the Where section sits just before Files');
+  assert.equal(stopOut, '', 'the stop mode prints nothing');
+  const gateOut = s.run('complete-check', stopEvent(s, 'old-1', example));
+  assert.ok(!gateOut.includes('no Where section'), 'the gate reads the example\'s Where section');
+  assert.ok(snippet.includes('`node "__HANDOFF_GUARD__" where --dir <folder>`'), 'the snippet names this host\'s where command');
 });
 
 test('grok-hooks.json has the documented Grok shape and only names real modes', () => {
@@ -466,6 +474,33 @@ test('stop (Grok): a turn that ran a tool but has no HANDOFF recap is blocked, o
   assert.equal(s.run('stop', stopEvent(s, 'sid-3', 'Hello there!')), '', 'a greeting with no tool is never blocked');
 });
 
+test('where gate (Grok): a recap with no Where section is blocked once and told the ~/.grok command; the where lines pass', () => {
+  const s = sandbox();
+  // No network: gh is never asked, and a gate that expects a block must not read "cannot verify" on a busy machine.
+  const quiet = { HANDOFF_GUARD_GH_PROBE: JSON.stringify({ status: 1, stdout: '', stderr: 'gh: not logged in' }), HANDOFF_GUARD_WHERE_GATE_MS: '60000' };
+  const stop = (sid, message, extra) => { // one turn end: the stop mode, then the gate
+    assert.equal(s.run('stop', stopEvent(s, sid, message, extra), [], quiet), '', 'the stop mode never blocks over the Where section');
+    return s.run('complete-check', stopEvent(s, sid, message, extra), [], quiet);
+  };
+  const bare = recap(['✓ a', '→ b']).replace('Where: none\n', '');
+  s.run('posttool', toolEvent(s, 'w-1')); // a tool ran: the recap gate in stop passes a reply that has a recap, and the Where check still runs
+  const out = JSON.parse(stop('w-1', bare));
+  assert.deepEqual(Object.keys(out).sort(), ['decision', 'reason']);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /^\[handoff-guard where gate\] The HANDOFF block has no Where section\./);
+  assert.ok(out.reason.includes('node ' + s.self + ' where --dir <folder>'), out.reason);
+  assert.equal(stop('w-1', bare, { stopHookActive: true }), '', 'the Where check blocks once, never in a loop');
+  assert.equal(stop('w-2', recap(['✓ a', '→ b'])), '', 'Where: none passes when no commit is ticked');
+  // The where command run with --host grok prints lines the gate accepts; one changed line is caught.
+  const lines = s.run('where', undefined, ['--dir', s.project], quiet).trim();
+  assert.match(lines, /^Where: /);
+  const pasted = recap(['✓ a', '→ b']).replace('Where: none', lines);
+  assert.equal(stop('w-3', pasted), '', 'the where lines, pasted unchanged, pass');
+  const typed = pasted.replace(/^( {2}branch )\S+/m, '$1not-this-one');
+  assert.notEqual(typed, pasted, 'the where lines name a branch');
+  assert.match(JSON.parse(stop('w-4', typed)).reason, /differs from git\.\n {2}typed: {3}branch not-this-one/);
+});
+
 // ---- E: hand-back on resume ----------------------------------------------------------------------------------
 test('resume-here (Grok): lifting a handed-off chat hands the work back to whoever took over', () => {
   const s = sandbox();
@@ -483,7 +518,7 @@ test('complete-check (Grok): a step wrapped onto an indented second line does no
   const msg = ['HANDOFF', 'Progress: 4/4 ▓▓▓▓▓▓▓▓▓▓ 100% — write world.txt after hello.txt', 'Steps:',
     '✓ create C:/tmp/grok-test/hello.txt', '✓ create C:/tmp/grok-test/world.txt',
     '✓ planning docs: none affected (checked — files are under', '  C:/tmp, outside the repo)', '✓ memory updated',
-    'Files:', '  C:/tmp/grok-test/world.txt'].join('\n');
+    'Where: none', 'Files:', '  C:/tmp/grok-test/world.txt'].join('\n');
   assert.equal(s.run('complete-check', stopEvent(s, 'x', msg)), '', 'a wrapped docs step followed by the memory step is complete');
   s.run('stop', stopEvent(s, 'x', msg));
   assert.deepEqual([s.note('x').progress.done, s.note('x').progress.total], [4, 4], 'the Files: list is not read as steps');
