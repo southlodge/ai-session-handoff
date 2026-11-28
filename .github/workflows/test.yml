@@ -25,8 +25,23 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node --version
       - run: npm test
-      - run: npm run mutate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == 22
+
+  # The full mutation run takes an hour or more on one machine, so it is split into 8 parts that run side by side.
+  # Each part checks its own unbroken copy first, then every eighth mutation; together they cover the whole list.
+  mutate:
+    name: mutate (part ${{ matrix.shard }} of 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: node mutate.mjs --jobs 2 --shard ${{ matrix.shard }}/8
 
   fence:
     name: fence (tests and mutations)

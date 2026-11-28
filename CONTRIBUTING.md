@@ -9,9 +9,15 @@ Thank you. Three rules keep the kit what it is:
 3. **Every guard has a test that fails when the guard is removed.** Run both before you open a pull request:
 
    ```sh
-   npm test          # 75 tests; uses a temporary home folder, never yours
-   npm run mutate    # 103 mutations; every one must be KILLED
+   npm test          # 145 tests; uses a temporary home folder, never yours
+   npm run mutate    # 224 mutations; every one must be KILLED
    ```
+
+   The full mutation run is long: about an hour on a fast machine measuring eight copies at once, and far
+   longer one at a time. `node mutate.mjs --jobs 4` measures four copies at once, and
+   `--shard 1/2` on one machine with `--shard 2/2` on another splits the list between them, the way CI does.
+   CI measures on Ubuntu only, so a mutation of a guard only Windows has is SKIPPED there: if you change one,
+   measure it on Windows with `--only`, and mark a new one `'win32'` in `mutate.mjs`.
 
    If you add a guard, add a line to `mutate.mjs` that breaks it, and a test that notices.
 

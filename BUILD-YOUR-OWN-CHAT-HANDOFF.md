@@ -60,9 +60,11 @@ the work moves, and **check** the summary's claims.
 
 ```text
  every reply ─────▶ Stop hook (async) ─▶ ~/.claude/handoff/<project>/<session>.json   ← "the note"
-                    Stop hook (sync)  ─▶ completion gate: a 100% claim with no docs
-                                         or memory step, or a doc that git says did
-                                         not change? → block, Claude must fix it
+                    Stop hook (sync)  ─▶ completion gate: a Where section that is
+                                         missing or differs from git, a 100% claim
+                                         with no docs or memory step, or a doc that
+                                         git says did not change? → block once,
+                                         Claude must fix it
 
  new chat ────────▶ SessionStart hook ─▶ reads the notes ─▶ short list for you,
                                                             full notes for Claude
@@ -96,19 +98,20 @@ Everything is stored as small JSON files under `~/.claude/handoff/`, one folder 
 
 | File                             | What it does                                                                                                                                                                   |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `handoff-guard.mjs`              | The script: 8 hook modes and 4 commands, 694 lines, Node built-ins only (`posttool` and `notes` are used only by Grok)                                                         |
-| `handoff-guard.test.mjs`         | 24 tests; each runs in a throwaway home folder and a throwaway git repo                                                                                                        |
+| `handoff-guard.mjs`              | The script: 8 hook modes and 5 commands, 1,036 lines, Node built-ins only (`posttool` and `notes` are used only by Grok)                                                       |
+| `handoff-guard.test.mjs`         | 91 tests; each runs in a throwaway home folder and a throwaway git repo                                                                                                        |
 | `mutate.mjs`                     | Breaks each guard in turn and checks that a test notices (section 7)                                                                                                           |
 | `install-claude.mjs`             | The installer: copies the script and merges the two files below into your `~/.claude`; a dry run unless you add `--write` (section 4)                                          |
 | `settings.fragment.json`         | The hook and status line entries to merge into `~/.claude/settings.json`                                                                                                       |
 | `CLAUDE.snippet.md`              | The recap convention, the definition of done, and compaction instructions                                                                                                      |
 | `BUILD-YOUR-OWN-CHAT-HANDOFF.md` | This guide                                                                                                                                                                     |
 | `README.md`                      | A one-page index of the kit                                                                                                                                                    |
-| Codex files                      | `BUILD-YOUR-OWN-CODEX-HANDOFF.md`, `codex-hooks.json`, `install-codex.mjs`, `AGENTS.snippet.md` and `handoff-guard.codex.test.mjs` (20 tests). Claude Code does not need them. |
-| Grok files                       | `BUILD-YOUR-OWN-GROK-HANDOFF.md`, `grok-hooks.json`, `install-grok.mjs`, `GROK.snippet.md` and `handoff-guard.grok.test.mjs` (31 tests). Claude Code does not need them.       |
+| Codex files                      | `BUILD-YOUR-OWN-CODEX-HANDOFF.md`, `codex-hooks.json`, `install-codex.mjs`, `AGENTS.snippet.md` and `handoff-guard.codex.test.mjs` (22 tests). Claude Code does not need them. |
+| Grok files                       | `BUILD-YOUR-OWN-GROK-HANDOFF.md`, `grok-hooks.json`, `install-grok.mjs`, `GROK.snippet.md` and `handoff-guard.grok.test.mjs` (32 tests). Claude Code does not need them.       |
 
-The commands Claude Code uses are `takeover` and `resume-here` (run by Claude, phase 5) and `list`, which you
-run yourself to see this folder's notes without opening a chat: `node ~/.claude/handoff-guard.mjs list`.
+The commands Claude Code uses are `where` (run by Claude for every recap, phases 1 and 7), `takeover` and
+`resume-here` (run by Claude, phase 5) and `list`, which you run yourself to see this folder's notes without
+opening a chat: `node ~/.claude/handoff-guard.mjs list`.
 
 The kit covers phases 1 to 8 below. Section 6 describes the extra features in our full version (about 1,800
 lines), so you can add the ones you want.
@@ -202,6 +205,9 @@ Steps:
 → write the lockout tests
 ○ planning docs updated
 ○ memory updated
+Where: repo shop, folder /home/you/shop
+  branch feat/login-throttle
+  last commit 3f2a91c04e, on GitHub · pull request: #12 open
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai
@@ -216,6 +222,7 @@ Every rule in the convention exists for a reason:
 | Exactly one `→` step                                      | It becomes the note's "next step", which is what the next chat starts from.                                                                      |
 | A specific title of 8 to 20 words                         | It is the note's name in the menu. "handoff fixes" means nothing a week later; "Login rate limit: per-IP throttle, lockout tests and docs" does. |
 | `ETA:`                                                    | Helps you choose which chat to resume.                                                                                                           |
+| `Where:` lines printed by the `where` command             | Tells the next chat where the work is. Claude pastes them, never types them; phase 7 checks them against git.                                    |
 | Lines no wider than 80 characters                         | Readable in narrow side panels without scrolling sideways.                                                                                       |
 | The last line ends with the Southlodge sign-off           | Branding, pushed right to column 80. The script strips it before it reads the block; delete it from the snippet to leave it out.                 |
 | At most 12 steps                                          | Long lists get cut off in menus; group small steps.                                                                                              |
@@ -404,10 +411,12 @@ numbers that came from tool output.
 
 ### Phase 7: the completion gate
 
-**Goal:** a recap that says 100% is accepted only when the documents describing the work were really updated.
+**Goal:** a recap's Where section must match git, and a recap that says 100% is accepted only when the documents
+describing the work were really updated.
 
 **Hook:** a **second** `Stop` entry, without `async`. It has to be synchronous, because only a synchronous hook
-can block.
+can block. That is also why the Where check lives here and not in phase 2's hook: Claude Code runs that one in the
+background, where a block is never seen.
 
 **How blocking works:** the hook prints `{"decision": "block", "reason": "..."}`. Claude Code does not end the
 turn; Claude reads the reason and carries on. On the re-issued reply, the input has `stop_hook_active: true`.
@@ -415,19 +424,28 @@ Use that flag to avoid an endless loop.
 
 **What `completeCheck()` does:**
 
-1. Does nothing unless the recap's bar is at 100%.
-2. **Every pass:** if the docs step names files, each named file must have changed according to git. A file
+1. **The Where check, first pass only, at any percentage.** If the reply has a `HANDOFF` block, read its
+   `Where:` section and, for every folder it names, ask git for the same lines the `where` command prints.
+   Block once, with the exact `where` command to run, when the section is missing, when a line differs from
+   git, when it names more than 6 folders, or when it says `Where: none` beside a ticked commit. A folder git
+   does not answer for within 4 seconds is skipped ("cannot verify"), never reported as different.
+2. Stops there unless the recap's bar is at 100%.
+3. **Every pass:** if the docs step names files, each named file must have changed according to git. A file
    counts as changed if it is new, if it was edited by more than whitespace, or if it was changed by a commit
-   the recap ticks as `✓ committed <sha>`. If any named file did not change, block, and keep blocking on every
-   re-issue. There are three honest ways out: edit the doc, tick the commit that changed it, or say "none
-   affected".
-3. **First pass only:** if there is no ticked docs step or no ticked memory step, block once with a reminder.
+   the recap ticks as `✓ committed <sha>`, made in this folder or in one the Where section names. If any named
+   file did not change, block, and keep blocking on every re-issue. There are three honest ways out: edit the
+   doc, tick the commit that changed it, or say "none affected".
+4. **First pass only:** if there is no ticked docs step or no ticked memory step, block once with a reminder.
+   When the Where check also blocks on this turn, one message carries both reasons.
    - A **docs step** names a docs word (docs, runbook, plan, status, readme, changelog), an action word
      (updated, refreshed, affected), and a `.md`, `.mdx` or `.txt` file, or the phrase "none affected".
    - A **memory step** contains "memory" and an action word.
-4. Not a git repository? Then nothing can be verified, so do not block.
+5. Not a git repository? Then nothing can be verified, so the docs check does not block.
 
-Two tricks the gate defends against, both found by trying to fool it:
+Three tricks the gate defends against, all found by trying to fool it:
+
+- **Typed Where lines.** A model that writes plausible lines instead of running the command is caught, because
+  the gate asks git itself. The pull-request clause is the one part it does not compare: that needs the network.
 
 - **Whitespace edits.** `echo " " >> docs/plan.md` makes git report the file as modified. The kit re-checks
   modified files with `git diff --ignore-all-space --ignore-blank-lines` and counts only real changes.
@@ -457,6 +475,15 @@ Hooks run on every chat, on text you do not fully control. Check each of these:
       contain `../`.
 - [ ] **A capped log.** `_trace.log` rotates at 1 MB.
 - [ ] **A kill switch.** `HANDOFF_GUARD_DISABLE=1`.
+- [ ] **Named folders are untrusted.** The Where section names folders, and git reads settings inside a folder
+      before it runs there. So the script takes only absolute local paths (no network shares or device paths),
+      reads each folder's git pointers and settings itself first and refuses one that names a network path,
+      points git at the folder with `-C` (on Windows, starting git inside the folder would run a `git.exe`
+      planted there), turns off the settings that run a program the folder names, and clears the `GIT_DIR`
+      family a git hook leaves behind. Some programs a network step runs cannot be turned off without breaking
+      the user's own (an ssh command, a credential helper), so `where` does not ask GitHub at all from a folder
+      whose own settings name one, or whose address is written `helper::` (as an `ext::` address is); it
+      prints from the last known copy and says so.
 - [ ] **No recursion.** If you extend the script to start `claude` itself (for example, to name a chat with a
       small model), set an environment variable such as `HANDOFF_GUARD_CHILD=1` on the child and exit early when
       it is set. Otherwise the child's hooks run the parent's hooks, over and over.
@@ -628,12 +655,12 @@ The kit's tests show the approach:
 
 Then **prove the tests can fail.** A check that can never fire looks exactly like a check that works. For each
 guard, delete it or flip it, run the tests, and confirm at least one fails. This is called mutation testing. The
-kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 103 in all
+kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 224 in all
 (these 10, one for the transcript token reader, three for file names with non-ASCII letters, four for the sign-off
-mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer and 55 for Grok). The 71 before the 2026-10-30 Grok round were killed
+mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok and 121 for the Where section and its check). The 71 before the 2026-10-30 Grok round were killed
 on Windows 11 and on Ubuntu 26.04 (Node 22); the 14 added that round were each proven killed on a throwaway
 copy; the full 85-mutant release run on 2026-10-30 killed 85/85 on Ubuntu 26.04 (Node 22) and, on Windows 11
-(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test).
+(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test). The Where round added tests (now 145) and mutations (now 224). On Ubuntu 26.04 (Node 22) the full run killed 216 of the 223 it could measure there; the 7 it missed were gaps in the tests, not in the guards. New and sharper tests then killed the 6 that Linux can see, and the 7th was marked Windows-only, because it breaks a guard only Windows has. On Windows 11 (Node 24) the 2 Windows-only mutations and all 7 were killed. Every one of the 224 has now been killed on the system where its guard runs; a full Windows run of all 224 on this kit state has not been done.
 
 | Mutation                              | Caught by                                   |
 | ------------------------------------- | ------------------------------------------- |
@@ -654,11 +681,14 @@ backup, rewrite a `settings.json` that did not need changing, replace your statu
 the convention instead of updating it, and add the convention again when you pasted it in by hand, and refuse
 to install beside the full hand-off system. The six installer tests catch every one.
 
-The kit's `mutate.mjs` does this for you: `node mutate.mjs` (it takes a few minutes). It works like this:
+The kit's `mutate.mjs` does this for you: `node mutate.mjs --jobs 4` (`--jobs` sets how many copies it measures
+at once; 1 if left out). It works like this:
 
 1. It copies the **whole** kit to a temp folder and runs all three test files on the unmutated copy. If that copy
    does not pass, it stops with "BASELINE FAILED".
-2. For each mutation it makes a fresh copy, applies one text replacement and runs the tests again.
+2. For each mutation it makes a fresh copy, applies one text replacement and runs the tests again, stopping at
+   the first test that fails: one is enough, and the line it prints names it. A run that passes 30 minutes is
+   stopped and counts as failed, like a survivor. Each copy is removed when it is done.
 3. It reports "KILLED" (a test failed, good), "SURVIVED" (no test noticed, bad) or "MISSING" (the code the
    mutation targets has changed, so update the mutation).
 

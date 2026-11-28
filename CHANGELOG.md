@@ -6,6 +6,48 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The Where section. Each recap block now says which repo, folder, branch and last commit the chat worked in,
+  whether that commit is on GitHub and, when `gh` can tell, its pull request. The model never types these lines:
+  it runs `handoff-guard.mjs where --dir <folder>` (one `--dir` per folder, at most 6) and pastes what it prints.
+  A chat that never touched git writes `Where: none`. In every snippet the section sits just before `Files:`.
+- The Where check. At the end of each turn `complete-check` asks git again for every folder the section names and
+  blocks once, with the exact command to run, when the section is missing, differs from git, names more than 6
+  folders, or says `none` beside a ticked commit. It runs in `complete-check`, not `stop`, because Claude Code runs
+  `stop` in the background, where a block is never seen. When the docs check blocks on the same turn, one message
+  carries both reasons. A folder whose git answers too slowly is skipped, never reported as different. The safety
+  screen below is stricter: a settings file it cannot read within 15 seconds refuses the folder, which blocks once.
+- Folder safety for both. A folder must be an absolute local path: network shares, device paths and relative paths
+  are refused unread. Before git runs in a folder, the script reads that folder's git pointers and settings, and
+  those of the folders above it, and refuses the folder if any of them names a network path, pulls in other
+  settings or borrows another repository's objects. It points git at the folder with `-C`, never by starting in
+  it, so a `git.exe` planted there never runs; it turns off the settings that would run a program the folder
+  names (the file monitor, hooks, `ext::` remotes); and it clears the `GIT_DIR` family a git hook leaves behind.
+  Before `where` asks GitHub, it checks that the folder's own settings name no program that asking would run: an
+  ssh or proxy command, a password prompt, a credential helper, the program the other end runs, or a remote
+  helper. If one does, it stays offline, prints from the last known copy and says so. The same settings in the
+  user's own settings file are the user's, and are trusted. An address written `helper::` (an `ext::` address is
+  one) keeps it offline wherever that address comes from, so a remote program never gets the chance to run.
+
+### Changed
+
+- The docs check at 100% also looks for a ticked commit in the folders the Where section names, so a commit made in
+  another checkout counts. It reads those commits with `git diff-tree` only, which never runs a program the
+  folder's settings name.
+- The mutation run stops each broken copy at its first failing test and names that test, can measure several
+  copies at once (`--jobs`, 1 if left out), stops any run that passes 30 minutes and counts it as failed, the
+  way a survivor is, and removes each copy when it is done; Ctrl-C stops every run it started and removes their
+  copies. The unbroken copy it checks first runs at the same load, to the end. The Where tests make one full run
+  take minutes, so measuring every copy to the end would take hours. `--shard k/n` measures every nth mutation,
+  starting with the kth, so several machines can share one full run.
+- CI runs the mutation run as its own job, in 8 parts side by side, instead of after the tests on one machine.
+  A mutation of a guard only Windows has is marked so; on other systems the run lists it as SKIPPED and leaves
+  it out of the count, so it is measured by a run on Windows.
+- The tests remove their temporary folders when they finish, and the mutation run gives each copy its own
+  temporary folder and removes it with the copy. Before, a long run could fill the disk.
+- 145 tests (was 75) and 224 mutations (was 103).
+
 ## [0.1.0] - 2026-11-19
 
 First public release. The repository went public on 6 November 2026.

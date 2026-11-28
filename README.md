@@ -49,10 +49,17 @@ Steps:
 → write the lockout tests
 ○ planning docs updated
 ○ memory updated
+Where: repo shop, folder /home/you/shop
+  branch feat/login-throttle
+  last commit 3f2a91c04e, on GitHub · pull request: #12 open
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai
 ```
+
+The `Where:` lines say which repo, folder, branch and commit the chat worked in. The model never types them: it
+runs `handoff-guard.mjs where` and pastes what it prints, and at the end of each turn a hook asks git again and
+sends the reply back once if the section is missing or differs.
 
 The next chat you open in that folder is told, before you type anything:
 
@@ -77,7 +84,8 @@ which has one mode per hook. The five diagrams below show the mechanics; each on
 [assets/diagrams/](assets/diagrams/) that you can open at full size. The small Node scripts that draw them live in
 [assets/diagrams/src/](assets/diagrams/src/); `node assets/diagrams/src/build.mjs` regenerates all five, and
 `node assets/diagrams/src/build.mjs --theme dark` regenerates their dark twins (`*.dark.svg`), which GitHub shows
-instead when you view the page in a dark theme.
+instead when you view the page in a dark theme. The diagrams do not show the Where section yet: at the end of each
+turn the same hook that checks a 100% claim also asks git for the Where section's facts, on every tool.
 
 **1. One script, three tools.** The hook events each tool fires, the modes of the script they reach, the note
 files on disk and the one question the script asks git.
@@ -90,8 +98,8 @@ files on disk and the one question the script asks git.
 </p>
 
 **2. Claude Code.** Session start shows the notes, every prompt checks whether this chat was handed off, every
-tool call is refused once it has been, the Stop hook saves the recap and checks a 100% claim, PostCompact keeps
-the compaction summary, and the status line paints the gauge.
+tool call is refused once it has been, the Stop hooks save the recap, check the Where section and check a 100%
+claim, PostCompact keeps the compaction summary, and the status line paints the gauge.
 
 <p align="center">
   <picture>
@@ -153,12 +161,19 @@ each tool and point back to it for the reasons.
 ## Check it before you install it
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 75 tests; never touches your real home folder
-node mutate.mjs                                                                               # 103 mutations; every one must be KILLED
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 145 tests; never touches your real home folder
+node mutate.mjs --jobs 4                                                                      # 224 mutations, 4 at a time; every one must be KILLED
 ```
 
 Run all three test files even if you use only one tool: they share one script. The mutation run breaks each
-guard in turn and checks that a test notices, so a passing suite means the tests are real.
+guard in turn and checks that a test notices, so a passing suite means the tests are real. Each broken copy
+stops at its first failing test, which names the test that caught it. `--jobs` sets how many copies run at once
+(1 if left out); `--only "<part>,<part>"` runs just the mutations whose names contain a part, for a quick look;
+`--shard 2/8` runs every eighth mutation starting with the second, so eight machines can share one full run (CI
+does this). Two mutations break guards only Windows has (a planted `git.exe`, and long folder paths), which no test
+can see elsewhere, so on Linux and macOS the run lists them as SKIPPED and counts them out; measure them on
+Windows. The tests remove their temporary folders when they finish, and the mutation run gives each copy its
+own temporary folder and removes it with the copy.
 
 ## The sign-off
 
@@ -195,7 +210,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 
 | File                            | For         | What it does                                                                                |
 | ------------------------------- | ----------- | ------------------------------------------------------------------------------------------- |
-| `handoff-guard.mjs`             | all three   | The script: one mode per hook, plus `takeover`, `resume-here`, `list` and `notes`           |
+| `handoff-guard.mjs`             | all three   | The script: one mode per hook, plus `takeover`, `resume-here`, `list`, `notes` and `where`  |
 | `settings.fragment.json`        | Claude Code | Hook and status line entries to merge into `~/.claude/settings.json`                        |
 | `CLAUDE.snippet.md`             | Claude Code | The recap convention, definition of done and compaction instructions                        |
 | `install-claude.mjs`            | Claude Code | Copies the script, merges the hooks and adds the convention; dry run unless `--write`       |
@@ -205,12 +220,12 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 | `grok-hooks.json`               | Grok        | Hook entries for `~/.grok/hooks/handoff-guard.json` (the installer fills in the path)       |
 | `install-grok.mjs`              | Grok        | Copies the script, hooks file and rules file; dry run unless `--write`                      |
 | `GROK.snippet.md`               | Grok        | The recap convention and handoff rules, for `~/.grok/rules/`                                |
-| `handoff-guard.test.mjs`        | Claude Code | 24 tests, including the installer's merge into your own settings                            |
-| `handoff-guard.codex.test.mjs`  | Codex       | 20 tests, including every JSON shape Codex accepts                                          |
-| `handoff-guard.grok.test.mjs`   | Grok        | 31 tests: the Windows status line, the hand-off notice, the Stop recap gate and more        |
+| `handoff-guard.test.mjs`        | Claude Code | 91 tests, including the installer's merge into your own settings                            |
+| `handoff-guard.codex.test.mjs`  | Codex       | 22 tests, including every JSON shape Codex accepts                                          |
+| `handoff-guard.grok.test.mjs`   | Grok        | 32 tests: the Windows status line, the hand-off notice, the Stop recap gate and more        |
 | `mutate.mjs`                    | all three   | Breaks each guard in turn and checks that a test notices                                    |
 | `package.json`                  | all three   | `npm test` and `npm run mutate`; no dependencies                                            |
-| `.github/workflows/test.yml`    | all three   | Runs the tests on Ubuntu and Windows for Node 20, 22 and 24, and the mutation run on Ubuntu; rebuilds and checks the diagrams |
+| `.github/workflows/test.yml`    | all three   | Runs the tests on Ubuntu and Windows for Node 20, 22 and 24, and the mutation run on Ubuntu in 8 parts; rebuilds and checks the diagrams |
 | `.github/workflows/fence.yml` and `.github/fence/` | all three | Refuses any web page, office document or link to a hosted Claude page, in every commit of a pull request and in the history of `main`; `npm run fence` runs its tests and mutations. It catches slips only: it cannot see words copied by hand, or a branch that never becomes a pull request |
 | `.github/ISSUE_TEMPLATE/`       | all three   | Bug report and feature request forms; security reports go through `SECURITY.md`             |
 | `.github/PULL_REQUEST_TEMPLATE.md` | all three | The checklist a change has to pass: tests, mutation run, diagram rebuild, built-ins only, dry-run installers |
@@ -225,7 +240,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 
 ## Status
 
-Early public release. The layout is flat on purpose: it is the exact tree the 75 tests and 103 mutations were
+Early public release. The layout is flat on purpose: it is the exact tree the 145 tests and 224 mutations were
 proven on. A folder per tool is planned next, with the same proof re-run. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Where it came from

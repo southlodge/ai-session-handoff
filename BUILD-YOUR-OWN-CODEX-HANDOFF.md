@@ -69,8 +69,8 @@ without it the script behaves as the Claude Code version. The flag changes three
 | `codex-hooks.json`             | The four Codex hook entries, with a `__HANDOFF_GUARD__` placeholder for the path |
 | `install-codex.mjs`            | Copies the script into `~/.codex` and merges the hooks; dry run by default       |
 | `AGENTS.snippet.md`            | The recap convention, the handoff rules and the definition of done, for Codex    |
-| `handoff-guard.codex.test.mjs` | 20 tests for the Codex side, including every JSON shape the hooks print          |
-| `handoff-guard.test.mjs`       | 24 tests for the Claude Code side (run all three; they share one script)         |
+| `handoff-guard.codex.test.mjs` | 22 tests for the Codex side, including every JSON shape the hooks print          |
+| `handoff-guard.test.mjs`       | 91 tests for the Claude Code side (run all three; they share one script)         |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)             |
 
 ---
@@ -169,6 +169,10 @@ because the recap is in the final message they receive.
 As in Claude Code, it ends the block with the sign-off `🛡 Southlodge.ai`, but at column 76: with wrap on, the Codex
 panel holds just under 80. The script strips the mark before it reads the block (phase 2 of the Claude Code guide).
 
+Just before `Files:` the block carries the Where section: the lines `node ~/.codex/handoff-guard.mjs where --dir
+<folder>` prints, pasted unchanged (`Where: none` for a chat that never touched git). The command wraps its lines
+at 76 columns on every tool, so they fit the Codex panel too.
+
 ### Phase 2: save a note (`Stop`, mode `stop`)
 
 Codex's `Stop` input includes `session_id`, `cwd`, `transcript_path` and `last_assistant_message`. The script
@@ -240,7 +244,10 @@ See section 5.
 
 ### Phase 7: the completion gate (`Stop`, mode `complete-check`)
 
-The gate is the same code as on Claude Code, with two Codex differences. When the recap's bar is at 100%:
+The gate is the same code as on Claude Code. It holds the Where check, at any percentage and on the first pass
+only: it blocks once when the Where section is missing, differs from git, names more than 6 folders, or says
+`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). The docs check has two Codex differences.
+When the recap's bar is at 100%:
 
 - on every pass, each doc named in the docs step must have really changed, according to git;
 - on the first pass only, a missing docs step blocks once with a reminder — but only when git shows files changed
@@ -259,7 +266,8 @@ seconds, no snapshot is written and that chat counts every change.
 
 It blocks by printing `{"decision": "block", "reason": "..."}`. Codex then keeps the turn going and gives the
 model the reason. On the re-issued turn the input has `stop_hook_active: true`, which the gate uses to block
-only once for the reminder.
+only once for the reminder and for the Where check. When both block on one turn, one message carries both
+reasons.
 
 Both `Stop` entries sit in one group with no `async` flag. Codex starts all matching hooks for an event at the
 same time, so the note writer does not hold up the gate, and the gate can still block.
@@ -275,7 +283,8 @@ printf '%s' '{"session_id":"dry","cwd":"/path/to/repo","stop_hook_active":true,"
 
 Everything in the Claude Code checklist applies unchanged: every mode exits 0, writes are atomic, credentials
 are redacted before a note is written, the regular expressions are bounded, file names are made safe, the log
-rotates at 1 MB and `HANDOFF_GUARD_DISABLE=1` switches it all off.
+rotates at 1 MB, the folders a Where section names are screened before git runs in them, and
+`HANDOFF_GUARD_DISABLE=1` switches it all off.
 
 Three Codex-specific points:
 
@@ -329,7 +338,7 @@ cannot block or add context. It suits a desktop notification; leave the handoff 
 ## 6. Testing it properly
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 75 tests
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 145 tests
 node mutate.mjs                                                                               # proves the tests can fail
 ```
 
@@ -352,9 +361,9 @@ throwaway home folder and a throwaway git repo. They check:
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder and first checks that the unmutated
 copy passes all three test files; if it does not, it stops, because a "kill" against a copy that already fails
-proves nothing. It then applies 103 mutations one at a time (18 shared guards, four of them for the sign-off mark;
+proves nothing. It then applies 224 mutations (121 for the Where section and its check; 18 shared guards, four of them for the sign-off mark;
 12 Codex guards; 1 Codex hooks guard; 5 Codex installer guards; 12 Claude installer guards; and the 55 Grok guards
-described in the Grok guide) and reports `KILLED` (a test failed, good), `SURVIVED` (no test noticed, bad) or
+described in the Grok guide) and reports `KILLED` (a test failed, good; the line names it), `SURVIVED` (no test noticed, bad) or
 `MISSING` (the code it targets has changed; update the mutation). When you add a guard, add a mutation for it.
 
 **Before you rely on it, check one real rollout file.** The token reader assumes the `token_count` event shape

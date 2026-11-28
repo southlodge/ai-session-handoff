@@ -14,6 +14,11 @@ The block contains, in this order:
 - `ETA: ~<time> this task · ~<time> remaining tasks`. An honest estimate, revised every reply.
 - `Steps:` on its own line, then ONE step per line: `✓ done`, `→ next` (exactly one), `○ remaining`. List the
   whole plan, at most 12 steps.
+- `Where:` which repo, folder, branch and commit this chat worked in. Run
+  `node "__HANDOFF_GUARD__" where --dir <folder>` (one `--dir` per folder, at most 6) and paste the
+  lines it prints unchanged; never type them. A chat that never touched git writes `Where: none`. At the end of
+  each turn a hook re-reads git and blocks once if the section is missing, differs from git, or says none beside a
+  ticked commit; its message gives the exact command.
 - `Files:` on its own line, then one touched file per line, indented two spaces.
 
 Keep every line in the block at most 80 characters wide. Continue a long `Progress:` title on the next line,
@@ -44,6 +49,9 @@ Steps:
 → write the lockout tests
 ○ planning docs updated
 ○ memory updated
+Where: repo shop, folder /home/you/shop
+  branch feat/login-throttle
+  last commit 3f2a91c04e, on GitHub · pull request: #12 open
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai
