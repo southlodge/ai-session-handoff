@@ -1078,6 +1078,24 @@ test("where: a folder's settings cannot run a remote program when the command as
   assert.match(r.stderr, /did not ask GitHub/, 'the address check refused it before git went online, and says so');
 });
 
+test("where: a folder's settings cannot start git's remote-program helper through an address written ext://", () => {
+  // git hands an address to its remote-program helper in two spellings: ext::command and ext://command (seen on git
+  // 2.52, in one throwaway folder with no network). The first is refused before git is asked, by the address check
+  // (the test above). The second is not caught by that check and does reach git, where the only thing that stops the
+  // helper starting is protocol.ext.allow=never on the command line. So this test is the one that measures that
+  // switch. The name after ext:// is made up and is no file, so nothing could run even if the helper did start; git's
+  // own trace says whether it started.
+  const { work } = whereShop();
+  gitT(work, 'config', 'protocol.ext.allow', 'always');
+  gitT(work, 'config', 'remote.origin.url', 'ext://no-such-program');
+  const trace = path.join(whereDir(), 'trace.txt');
+  const r = whereRun([work], { GIT_TRACE: trace });
+  const seen = fs.readFileSync(trace, 'utf8');
+  assert.match(seen, /trace: built-in: git ls-remote/, 'git was asked, so the switch on its command line is what is being measured');
+  assert.doesNotMatch(seen, /remote-ext/, "git's remote-program helper was not started");
+  assert.match(r.stderr, /could not reach GitHub from /, 'and the command says it could not reach GitHub');
+});
+
 test("where: a folder's hooks do not run when the command updates its copy of the branch", () => {
   const { root, work } = whereShop();
   const { mark, program } = wherePlant(root, 'refhook');

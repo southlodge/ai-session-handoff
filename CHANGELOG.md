@@ -29,6 +29,8 @@ All notable changes to this project are recorded here. The format follows
   helper. If one does, it stays offline, prints from the last known copy and says so. The same settings in the
   user's own settings file are the user's, and are trusted. An address written `helper::` (an `ext::` address is
   one) keeps it offline wherever that address comes from, so a remote program never gets the chance to run.
+  An address written `ext://` is not of that form and does reach git, where the switch that turns off `ext::`
+  remotes refuses it; a test plants one, and a mutation that drops the switch proves the test notices.
 
 ### Changed
 
@@ -46,7 +48,7 @@ All notable changes to this project are recorded here. The format follows
   it out of the count, so it is measured by a run on Windows.
 - The tests remove their temporary folders when they finish, and the mutation run gives each copy its own
   temporary folder and removes it with the copy. Before, a long run could fill the disk.
-- 145 tests (was 75) and 224 mutations (was 103).
+- 146 tests (was 75) and 225 mutations (was 103).
 
 ## [0.1.0] - 2026-11-19
 

@@ -9,8 +9,8 @@ Thank you. Three rules keep the kit what it is:
 3. **Every guard has a test that fails when the guard is removed.** Run both before you open a pull request:
 
    ```sh
-   npm test          # 145 tests; uses a temporary home folder, never yours
-   npm run mutate    # 224 mutations; every one must be KILLED
+   npm test          # 146 tests; uses a temporary home folder, never yours
+   npm run mutate    # 225 mutations; every one must be KILLED
    ```
 
    The full mutation run is long: about an hour on a fast machine measuring eight copies at once, and far
