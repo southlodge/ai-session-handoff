@@ -213,10 +213,12 @@ const mutations = [
   ['the printing command gives up as early as before (where, busy machine)', G, 'const WHERE_PRINT_MS = 15000;', 'const WHERE_PRINT_MS = 4000;'],
   ['which doc changed in a named folder takes the short limit (where)', G, "'--root', sha], WHERE_LOOKUP_MS)", "'--root', sha], whereLocalMs)"],
   ['is this a checkout takes the short limit so a named folder is dropped (where)', G, "'--is-inside-work-tree'], WHERE_LOOKUP_MS)", "'--is-inside-work-tree'], whereLocalMs)"],
-  // No mutation drops protocol.ext.allow=never from WHERE_NET_FLAGS: an ext:: address is written helper::, and the
-  // address check in whereRefresh refuses every such address, from any settings file, before git goes online. So no
-  // folder can reach the flag, and no test can see it go. It stays as a second layer. Removing that address check
-  // is measured below, and the ext:: test kills it.
+  // An address written ext::command never reaches git: the address check in whereRefresh refuses every helper:: address
+  // first, and removing that check is measured below. An address written ext://command is not caught by that check
+  // and does reach git, where protocol.ext.allow=never alone stops git's remote-program helper starting (seen on git
+  // 2.52). An earlier note here said no folder could reach the flag; the "address written ext://" test shows one can,
+  // and it kills this mutation.
+  ['a folder setting can start a remote program when where asks GitHub (where safety)', G, "const WHERE_NET_FLAGS = ['-c', 'protocol.ext.allow=never', '-c', `core.hooksPath=${os.devNull}`];", "const WHERE_NET_FLAGS = ['-c', `core.hooksPath=${os.devNull}`];"],
   ["a folder's hooks run when where updates its copy of the branch (where safety)", G, "const WHERE_NET_FLAGS = ['-c', 'protocol.ext.allow=never', '-c', `core.hooksPath=${os.devNull}`];", "const WHERE_NET_FLAGS = ['-c', 'protocol.ext.allow=never'];"],
   ["a tag with the branch's name changes the branch shown (where)", G, "g(['symbolic-ref', '-q', 'HEAD'])", "g(['symbolic-ref', '--short', '-q', 'HEAD'])"],
   ['an indented line after Where: none joins the entry before it (where)', G, '      cur = null;\n      if (/^Where:', '      if (/^Where:'],

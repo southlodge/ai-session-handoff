@@ -483,7 +483,9 @@ Hooks run on every chat, on text you do not fully control. Check each of these:
       family a git hook leaves behind. Some programs a network step runs cannot be turned off without breaking
       the user's own (an ssh command, a credential helper), so `where` does not ask GitHub at all from a folder
       whose own settings name one, or whose address is written `helper::` (as an `ext::` address is); it
-      prints from the last known copy and says so.
+      prints from the last known copy and says so. An address written `ext://` is not of that form and does
+      reach git; there `protocol.ext.allow=never` on git's command line is what stops the remote helper, so
+      keep that switch even with the address check in place.
 - [ ] **No recursion.** If you extend the script to start `claude` itself (for example, to name a chat with a
       small model), set an environment variable such as `HANDOFF_GUARD_CHILD=1` on the child and exit early when
       it is set. Otherwise the child's hooks run the parent's hooks, over and over.
@@ -655,12 +657,12 @@ The kit's tests show the approach:
 
 Then **prove the tests can fail.** A check that can never fire looks exactly like a check that works. For each
 guard, delete it or flip it, run the tests, and confirm at least one fails. This is called mutation testing. The
-kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 224 in all
+kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 225 in all
 (these 10, one for the transcript token reader, three for file names with non-ASCII letters, four for the sign-off
-mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok and 121 for the Where section and its check). The 71 before the 2026-10-30 Grok round were killed
+mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok and 122 for the Where section and its check). The 71 before the 2026-10-30 Grok round were killed
 on Windows 11 and on Ubuntu 26.04 (Node 22); the 14 added that round were each proven killed on a throwaway
 copy; the full 85-mutant release run on 2026-10-30 killed 85/85 on Ubuntu 26.04 (Node 22) and, on Windows 11
-(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test). The Where round added tests (now 145) and mutations (now 224). On Ubuntu 26.04 (Node 22) the full run killed 216 of the 223 it could measure there; the 7 it missed were gaps in the tests, not in the guards. New and sharper tests then killed the 6 that Linux can see, and the 7th was marked Windows-only, because it breaks a guard only Windows has. On Windows 11 (Node 24) the 2 Windows-only mutations and all 7 were killed. Every one of the 224 has now been killed on the system where its guard runs; a full Windows run of all 224 on this kit state has not been done.
+(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test). The Where round added tests (now 145) and mutations (now 224). On Ubuntu 26.04 (Node 22) the full run killed 216 of the 223 it could measure there; the 7 it missed were gaps in the tests, not in the guards. New and sharper tests then killed the 6 that Linux can see, and the 7th was marked Windows-only, because it breaks a guard only Windows has. On Windows 11 (Node 24) the 2 Windows-only mutations and all 7 were killed. Every one of the 224 has now been killed on the system where its guard runs; a full Windows run of all 224 on this kit state has not been done. A later fix added one test (now 146) and one mutation (now 225). The switch `protocol.ext.allow=never` had had no mutation, on the belief that the address check kept every folder from reaching it; an address written `ext://` does reach it, and the new test kills the mutation that drops it (Windows 11, Node 24, on a throwaway copy of the kit; CI measures it on Ubuntu).
 
 | Mutation                              | Caught by                                   |
 | ------------------------------------- | ------------------------------------------- |
