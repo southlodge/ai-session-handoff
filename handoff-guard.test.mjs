@@ -2,6 +2,7 @@
 // Each test gets its own temporary HOME and project folder, so your real ~/.claude is never touched.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,7 @@ const INSTALLER = path.join(path.dirname(SCRIPT), 'install-claude.mjs');
 // with no tests run, so it is removed first.
 for (const k of ['HANDOFF_GUARD_DISABLE', 'GROK_HOOK_EVENT', 'HANDOFF_GUARD_HOST']) delete process.env[k];
 process.env.HANDOFF_GUARD_IMPORT = '1';
-const { whereFolderAllowed, whereGit, whereHopsAllowed, whereWrap } = await import(pathToFileURL(SCRIPT).href);
+const { whereFolderAllowed, whereGit, whereHopsAllowed, whereWrap, testCounts, testsKeeper, testsLabel, testsChosenPrint, testsValidCode, TESTS_MAX_COLS, TESTS_CODE_RE, verifyCommandAllowed, verifyLaunch } = await import(pathToFileURL(SCRIPT).href);
 delete process.env.HANDOFF_GUARD_IMPORT;
 assert.equal(typeof whereWrap, 'function', 'the guard loaded without running a mode');
 
@@ -47,7 +48,7 @@ function sandbox() {
 }
 
 const recap = (steps, title = 'Login rate limit: add a per-IP throttle and tests to the auth endpoint') =>
-  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nFiles:\n  src/auth.ts\n\`\`\``;
+  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nTests: none run in this chat\nFiles:\n  src/auth.ts\n\`\`\``;
 
 // The sign-off the snippets put on the block's last line, padded here to column 80 (the Codex snippet uses 76).
 const MARK = '🛡 Southlodge.ai';
@@ -85,7 +86,9 @@ test('the CLAUDE.snippet.md example parses: wrapped title joined, bar from the s
   const last = lines[lines.length - 2]; // the line before the closing fence
   assert.ok(last.endsWith(`  ${MARK}`) && [...last].length === 80, 'the sign-off ends in column 80');
   assert.ok(!snippet.includes('\u{FE0F}'), 'the shield has no emoji variation selector');
-  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nFiles:\n/, 'the Where section sits just before Files');
+  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nTests: [^\n]+(?:\n {2,}[^\n]+)*\nFiles:\n/, 'the Where section, then the Tests section, sit just before Files');
+  const typedTests = /\nTests: [^\n]+(?:\n {2,}[^\n]+)*/.exec(example)[0].trim().split('\n');
+  assert.ok(typedTests.length >= 1 && typedTests.length <= 5 && typedTests.every((l) => [...l].length <= TESTS_MAX_COLS), 'the example Tests section is 1 to 5 lines of at most 76 columns');
   assert.equal(stopOut, '', 'the stop mode prints nothing');
   const gateOut = s.run('complete-check', { session_id: 'old-1', cwd: s.project, last_assistant_message: example });
   assert.ok(!gateOut.includes('no Where section'), 'the gate reads the example\'s Where section');
@@ -444,6 +447,432 @@ const whereDone = (lines, sha) => { // sha may be a list: each is ticked on its 
 };
 const WHERE_GATE = /\[handoff-guard where gate\]/;
 const WHERE_FAKE_SHA = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f60789';
+
+// ---- the Tests section: made by the test command, compared (never run) by complete-check ----------------------------
+// Counts come from a runner's own summary, a receipt holds the facts of one run, and the gate only compares the typed
+// section with the receipts. Every run here is a tiny node script in a throwaway repository; nothing reaches a network.
+const T_SPEC = (passed, failed, skipped = 0, before = []) => `${[...before, `ℹ tests ${passed + failed + skipped}`, 'ℹ suites 0', `ℹ pass ${passed}`, `ℹ fail ${failed}`, 'ℹ cancelled 0', `ℹ skipped ${skipped}`, 'ℹ todo 0', 'ℹ duration_ms 12'].join('\n')}\n`;
+const T_HOME = path.join(WHERE_HOME, '.claude', 'handoff', '_tests');
+const tNoSession = () => { const e = { ...env }; for (const k of ['HANDOFF_GUARD_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID']) delete e[k]; return e; };
+let tSeq = 0;
+const tSid = () => `T${process.pid}x${++tSeq}`;
+function tRepo() { // a committed runner that prints out.txt and exits with code.txt, plus a script that never ends
+  const work = path.join(whereTmp, `tests-${++tSeq}`);
+  fs.mkdirSync(work);
+  gitT(work, 'init', '-q', '-b', 'main');
+  gitIdentity(work);
+  gitT(work, 'config', 'core.autocrlf', 'false'); // a checkout must give back the bytes that were committed
+  fs.writeFileSync(path.join(work, 'fake.mjs'), "import fs from 'node:fs';\nprocess.stdout.write(fs.readFileSync('out.txt', 'utf8'));\nprocess.exitCode = Number(fs.readFileSync('code.txt', 'utf8').trim() || 0);\n");
+  fs.copyFileSync(path.join(work, 'fake.mjs'), path.join(work, 'fake2.mjs'));
+  fs.writeFileSync(path.join(work, 'hang.mjs'), 'setTimeout(() => {}, 600000);\n');
+  gitT(work, 'add', 'fake.mjs', 'fake2.mjs', 'hang.mjs');
+  gitT(work, 'commit', '-q', '-m', 'runner');
+  tOut(work, T_SPEC(3, 0));
+  return work;
+}
+const tOut = (work, text, code = 0) => { fs.writeFileSync(path.join(work, 'out.txt'), text); fs.writeFileSync(path.join(work, 'code.txt'), String(code)); };
+const tTest = (sid, dir, words, extraEnv = {}) => spawnSync(process.execPath, [SCRIPT, 'test', '--session', sid, '--dir', dir, '--', ...words], { encoding: 'utf8', env: { ...env, ...extraEnv }, windowsHide: true });
+const tPrint = (sid) => { const r = spawnSync(process.execPath, [SCRIPT, 'tests', '--session', sid], { encoding: 'utf8', env, windowsHide: true }); assert.equal(r.status, 0, `tests exits 0: ${r.stderr}`); return r.stdout.trimEnd().split('\n'); };
+const tRun = (sid, dir, words = ['node', 'fake.mjs'], extraEnv) => { const r = tTest(sid, dir, words, extraEnv); assert.ok(r.stderr.includes('receipt saved'), `a receipt was saved: ${r.stderr}`); return r; };
+const tReply = (lines, files = ['docs/x.md'], extra = {}) => whereReply(['Where: none', ...lines, 'Files:', ...files.map((f) => `  ${f}`)], extra);
+const tGate = (sid, lines, files, pass2 = false) => {
+  const input = { session_id: sid, cwd: proj, stop_hook_active: pass2, last_assistant_message: tReply(lines, files) };
+  assert.equal(run('stop', input), '', 'the stop mode never blocks over the Tests section');
+  return json(run('complete-check', input));
+};
+const TESTS_GATE = /\[handoff-guard tests gate\]/;
+const tReceipt = (sid, over = {}) => ({ v: 1, session_id: sid, folder: '', cwd: whereTmp, repo: '', command: 'node fake.mjs', label: 'fake.mjs', runner: 'node', counts: { tests: 3, passed: 3, failed: 0, skipped: 0 }, failed_names: [], load_failed: false, load_failed_name: '', exit: 0, signal: null, timed_out: false, started: new Date().toISOString(), finished: new Date().toISOString(), code: null, ...over });
+let tPlantSeq = 0;
+const tPlant = (sid, over = {}, { name, raw } = {}) => { // a receipt written by hand, for the shapes a real run is slow to make
+  const dir = path.join(T_HOME, sid);
+  fs.mkdirSync(dir, { recursive: true });
+  const n = ++tPlantSeq;
+  const file = path.join(dir, name || `${1700000000000 + n}-${String(n).padStart(8, '0')}.json`);
+  fs.writeFileSync(file, raw ?? JSON.stringify(tReceipt(sid, over)));
+  return file;
+};
+
+test('tests: a runner summary is read as counts, and anything else says "count unknown" rather than 0 of 0', () => {
+  const c = (raw) => testCounts(raw);
+  let r = c(T_SPEC(2, 1, 0, ['✖ bad one (2ms)']));
+  assert.deepEqual([r.runner, r.counts, r.failedNames, r.loadFailed], ['node', { tests: 3, passed: 2, failed: 1, skipped: 0 }, ['bad one'], false], 'node spec');
+  r = c('# tests 4\n# suites 0\n# pass 3\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\nnot ok 2 - a thing\n');
+  assert.deepEqual([r.counts, r.failedNames], [{ tests: 4, passed: 3, failed: 1, skipped: 0 }, ['a thing']], 'node TAP');
+  r = c('ℹ tests 5\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 1\n');
+  assert.deepEqual(r.counts, { tests: 5, passed: 3, failed: 0, skipped: 2 }, 'skipped and todo both count as skipped');
+  r = c('ℹ tests 4\nℹ pass 3\nℹ fail 0\nℹ cancelled 1\nℹ skipped 0\nℹ todo 0\n');
+  assert.deepEqual(r.counts, { tests: 4, passed: 3, failed: 1, skipped: 0 }, 'a cancelled test is a failed one');
+  r = c(' Test Files  1 failed (1)\n      Tests  1 failed | 2 passed (3)\n FAIL  a.test.ts > suite > bad one\n');
+  assert.deepEqual([r.runner, r.counts, r.failedNames], ['vitest', { tests: 3, passed: 2, failed: 1, skipped: 0 }, ['suite > bad one']], 'vitest');
+  r = c('FAIL src/a.test.js\n  ● suite › bad one\nTests:       1 failed, 2 skipped, 52 passed, 55 total\n');
+  assert.deepEqual([r.runner, r.counts, r.failedNames], ['jest', { tests: 55, passed: 52, failed: 1, skipped: 2 }, ['suite › bad one']], 'jest');
+  r = c('FAILED t.py::test_x - assert 1 == 2\n=== 1 failed, 2 passed in 0.21s ===\n');
+  assert.deepEqual([r.runner, r.counts, r.failedNames], ['pytest', { tests: 3, passed: 2, failed: 1, skipped: 0 }, ['t.py::test_x']], 'pytest');
+  r = c('running 3 tests\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n---- tests::bad stdout ----\n');
+  assert.deepEqual([r.runner, r.counts, r.failedNames], ['cargo', { tests: 3, passed: 2, failed: 1, skipped: 0 }, ['tests::bad']], 'cargo');
+  r = c(`${T_SPEC(1, 0)}test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n`);
+  assert.deepEqual([r.runner, r.counts], ['mixed', null], 'two runners with a summary each: no count is guessed');
+  r = c('ℹ tests 5\nℹ pass 2\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n');
+  assert.equal(r.counts, null, 'a total that does not add up is no count');
+  r = c('hello\nall good\n');
+  assert.deepEqual([r.runner, r.counts, r.failedNames], ['', null, []], 'no summary, no count');
+  assert.equal(c('ℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n').counts, null, 'never "0 of 0 passed"');
+  r = c(`✖ /p/broken.test.mjs (2ms)\n${T_SPEC(0, 1).split('\n').slice(0, 1).join('\n')}\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n`);
+  assert.equal(r.counts, null, 'a file that did not load gives no count');
+  assert.ok(r.loadFailed && r.loadFailedName.endsWith('broken.test.mjs'), 'and is named');
+  r = c(`${Array.from({ length: 7 }, (_, i) => `✖ bad ${i} (1ms)`).join('\n')}\n${T_SPEC(0, 7)}`);
+  assert.equal(r.failedNames.length, 5, 'at most five failed names are kept');
+  r = c(`\x1b[31m✖ bad one (2ms)\x1b[0m\nℹ tests 0\rℹ tests 3\n\x1b[32mℹ pass 2\x1b[0m\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n`);
+  assert.deepEqual([r.counts?.tests, r.failedNames], [3, ['bad one']], 'colour codes are removed and a line redrawn in place counts as its last drawing');
+});
+
+test('tests: the output keeper reads whole lines across chunks and multi-byte characters, and drops the rest', () => {
+  const keeper = testsKeeper();
+  const bytes = Buffer.from(`noise line\n${T_SPEC(3, 0)}more noise\n`, 'utf8');
+  const at = bytes.indexOf(0xe2) + 1; // inside the 3-byte "ℹ"
+  keeper.write(bytes.subarray(0, at));
+  keeper.write(bytes.subarray(at, at + 7));
+  keeper.write(bytes.subarray(at + 7));
+  const kept = keeper.end();
+  assert.ok(!kept.includes('noise'), 'lines the counting never reads are dropped');
+  assert.equal(testCounts(kept).counts?.tests, 3);
+  const last = testsKeeper();
+  last.write(Buffer.from('ℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0'));
+  assert.equal(testCounts(last.end()).counts?.passed, 1, 'a last line with no newline is kept');
+});
+
+test('tests: labels, code files and the fingerprint helpers', () => {
+  assert.equal(testsLabel('node a/b/fake.mjs --x'), 'fake.mjs');
+  assert.equal(testsLabel('npm test'), 'npm test');
+  assert.equal(testsLabel('node --test a.mjs b.mjs c.mjs'), 'a.mjs +2 more');
+  assert.equal(TESTS_MAX_COLS, 76);
+  assert.ok(TESTS_CODE_RE.test('a.mjs') && TESTS_CODE_RE.test('A.PY') && TESTS_CODE_RE.test('src/x.tsx') && !TESTS_CODE_RE.test('a.md') && !TESTS_CODE_RE.test('out.txt'));
+  const head = '1'.repeat(40);
+  assert.equal(testsValidCode({ head, overlay: {} }), true);
+  assert.equal(testsValidCode({ head: '', overlay: { 'a/b.mjs': 'abc', 'c.py': null } }), true);
+  for (const bad of [null, [], { head: 'zz', overlay: {} }, { head, overlay: null }, { head, overlay: [] }, { head, overlay: { '../x.mjs': 'a' } }, { head, overlay: { 'a.txt': 'a' } }, { head, overlay: { '/abs.mjs': 'a' } }, { head, overlay: { 'C:x.mjs': 'a' } }, { head, overlay: { 'a.mjs': 5 } }]) {
+    assert.equal(testsValidCode(bad), false, JSON.stringify(bad));
+  }
+  const start = { head, overlay: { 'a.mjs': 'h1' } };
+  assert.equal(testsChosenPrint(start, { head, overlay: { 'a.mjs': 'h1', 'new.mjs': 'h2' } }).overlay['new.mjs'], 'h2', 'files a run only added leave the end as the truer picture');
+  assert.equal(testsChosenPrint(start, { head, overlay: { 'a.mjs': 'h9' } }), start, 'a file the run changed: the start is what the tests saw');
+  assert.equal(testsChosenPrint(start, { head, overlay: {} }), start, 'a file gone at the end: the start');
+  assert.equal(testsChosenPrint(start, { head: '2'.repeat(40), overlay: { 'a.mjs': 'h1' } }), start, 'HEAD moved during the run: the start');
+  assert.equal(testsChosenPrint(start, { head: null, overlay: null }), start, 'an end that could not be read: the start');
+  assert.equal(testsChosenPrint({ head, overlay: null }, start), null, 'a start that could not be read: no code is claimed');
+  assert.equal(testsChosenPrint({ head: null, overlay: null }, start), null);
+});
+
+test('tests: a run saves a receipt and the printed section names counts, failures, code state and breaks', () => {
+  const work = tRepo(), sid = tSid();
+  assert.deepEqual(tPrint(sid), ['Tests: none run in this chat'], 'before any run');
+  tOut(work, T_SPEC(2, 1, 0, ['✖ bad one (2ms)']), 1);
+  const r = tRun(sid, work);
+  assert.equal(r.status, 1, 'the command\'s own exit code comes back');
+  assert.ok(r.stdout.includes('✖ bad one (2ms)'), 'the runner\'s own output passes through');
+  assert.match(r.stderr, /receipt saved: 2 of 3 passed\. Print the hand-off lines with: node \S+handoff-guard\.mjs tests\r?\n/);
+  assert.deepEqual(tPrint(sid), [
+    'Tests: 1 run in this chat, built this job: count unknown',
+    '  fake.mjs: 2 of 3 passed, 1 failed, on this code',
+    '    first failed: bad one',
+    '  breaks caught: no deliberate breaks yet',
+  ]);
+  const store = path.join(T_HOME, sid);
+  const files = fs.readdirSync(store);
+  assert.equal(files.length, 1);
+  assert.match(files[0], /^\d{13}-[0-9a-f]{8}\.json$/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(store, files[0]), 'utf8'));
+  assert.deepEqual([receipt.v, receipt.session_id, receipt.command, receipt.exit, receipt.timed_out, receipt.signal, receipt.failed_names, receipt.counts],
+    [1, sid, 'node fake.mjs', 1, false, null, ['bad one'], { tests: 3, passed: 2, failed: 1, skipped: 0 }]);
+  assert.match(receipt.code.head, /^[0-9a-f]{40}$/, 'the receipt holds the code fingerprint');
+  assert.deepEqual(receipt.code.overlay, {});
+});
+
+test('tests: "built this job" compares the earliest run on committed code with the latest', () => {
+  const work = tRepo(), sid = tSid();
+  tRun(sid, work);
+  tRun(sid, work);
+  assert.equal(tPrint(sid)[0], 'Tests: 2 runs in this chat, built this job: no new tests');
+  tOut(work, T_SPEC(5, 0));
+  tRun(sid, work);
+  let lines = tPrint(sid);
+  assert.equal(lines[0], 'Tests: 3 runs in this chat, built this job: +2 tests');
+  assert.equal(lines[1], '  fake.mjs: 5 of 5 passed, on this code', 'one line per command, the latest run');
+  tOut(work, T_SPEC(4, 0).replace('ℹ tests 4', 'ℹ tests 9'));
+  tRun(sid, work);
+  assert.equal(tPrint(sid)[0], 'Tests: 4 runs in this chat, built this job: count unknown', 'a latest run with no count has no difference');
+  const sid3 = tSid(); // fewer tests than the first run
+  tOut(work, T_SPEC(5, 0));
+  tRun(sid3, work);
+  tOut(work, T_SPEC(4, 0));
+  tRun(sid3, work);
+  assert.equal(tPrint(sid3)[0], 'Tests: 2 runs in this chat, built this job: -1 test');
+  tOut(work, T_SPEC(6, 0));
+  tRun(sid3, work);
+  assert.equal(tPrint(sid3)[0], 'Tests: 3 runs in this chat, built this job: +1 test', 'the singular');
+  const sid2 = tSid(); // a first run on uncommitted code is no base
+  fs.writeFileSync(path.join(work, 'extra.mjs'), 'export const x = 1;\n');
+  tOut(work, T_SPEC(3, 0));
+  tRun(sid2, work);
+  tRun(sid2, work);
+  lines = tPrint(sid2);
+  assert.equal(lines[0], 'Tests: 2 runs in this chat, built this job: count unknown', 'runs on uncommitted work make no base');
+});
+
+test('tests: the code state follows the content: uncommitted, committed, edited since, and a new file', () => {
+  const work = tRepo(), sid = tSid();
+  const state = () => tPrint(sid).find((l) => l.startsWith('  fake.mjs:')).split(', ').at(-1);
+  fs.writeFileSync(path.join(work, 'feature.mjs'), 'export const a = 1;\n');
+  tRun(sid, work);
+  assert.equal(state(), 'on uncommitted work');
+  gitT(work, 'add', 'feature.mjs');
+  gitT(work, 'commit', '-q', '-m', 'feature');
+  assert.equal(state(), 'on this code', 'committing exactly the tested work keeps it on this code');
+  fs.appendFileSync(path.join(work, 'feature.mjs'), 'export const b = 2;\n');
+  assert.equal(state(), 'code changed since', 'an edit after the run');
+  gitT(work, 'checkout', '-q', 'feature.mjs');
+  assert.equal(state(), 'on this code', 'put back exactly, it is the same code again');
+  fs.writeFileSync(path.join(work, 'notes.md'), 'docs only\n');
+  gitT(work, 'add', 'notes.md');
+  gitT(work, 'commit', '-q', '-m', 'docs');
+  assert.equal(state(), 'on this code', 'committing a non-code file changes nothing');
+  fs.writeFileSync(path.join(work, 'later.mjs'), 'export const c = 3;\n');
+  gitT(work, 'add', 'later.mjs');
+  gitT(work, 'commit', '-q', '-m', 'later');
+  assert.equal(state(), 'code changed since', 'a new code file committed after the run');
+  const work2 = tRepo(), sid2 = tSid();
+  tRun(sid2, work2);
+  fs.writeFileSync(path.join(work2, 'fresh.mjs'), 'export const d = 4;\n');
+  assert.equal(tPrint(sid2).find((l) => l.startsWith('  fake.mjs:')).split(', ').at(-1), 'code changed since', 'a new code file left uncommitted after the run');
+});
+
+test('tests: a repository with a content filter, and a folder that is no repository, say "code not checked"', () => {
+  const work = tRepo(), sid = tSid();
+  gitT(work, 'config', 'filter.x.clean', 'cat');
+  tRun(sid, work);
+  assert.equal(tPrint(sid)[1], '  fake.mjs: 3 of 3 passed, code not checked', 'a filter is a program git would run while diffing');
+  const bare = fs.mkdtempSync(path.join(whereTmp, 'nogit-'));
+  fs.copyFileSync(path.join(work, 'fake.mjs'), path.join(bare, 'fake.mjs'));
+  tOut(bare, T_SPEC(1, 0));
+  const sid2 = tSid();
+  tRun(sid2, bare);
+  assert.deepEqual(tPrint(sid2).slice(0, 2), ['Tests: 1 run in this chat, built this job: count unknown', '  fake.mjs: 1 of 1 passed, code not checked']);
+});
+
+test('tests: an exit code with no summary, and a run stopped at the time limit, are said plainly', () => {
+  const work = tRepo(), sid = tSid();
+  tOut(work, 'no summary here\n', 3);
+  const r = tRun(sid, work);
+  assert.equal(r.status, 3);
+  assert.deepEqual(tPrint(sid).slice(1, 3), ['  fake.mjs: count unknown, on this code', '    exit code 3']);
+  const sid2 = tSid();
+  const hung = tRun(sid2, work, ['node', 'hang.mjs'], { HANDOFF_GUARD_TEST_TIMEOUT_MS: '1500' });
+  assert.equal(hung.status, 1, 'a run stopped at the limit never exits 0');
+  assert.match(hung.stderr, /stopped at the time limit/);
+  assert.deepEqual(tPrint(sid2).slice(1, 3), ['  hang.mjs: count unknown, on this code', '    stopped at the time limit']);
+});
+
+test('tests: two commands print two lines, the newest first, and the section never passes 5 lines or 76 columns', () => {
+  const work = tRepo(), sid = tSid();
+  tOut(work, T_SPEC(2, 1, 0, ['✖ ' + 'a very long failing test name '.repeat(6) + ' (2ms)']), 1);
+  tRun(sid, work);
+  tRun(sid, work, ['node', 'fake2.mjs']);
+  let lines = tPrint(sid);
+  assert.equal(lines[0], 'Tests: 2 runs in this chat, built this job: count unknown');
+  assert.deepEqual(lines.filter((l) => l.startsWith('  fake')).map((l) => l.split(':')[0]), ['  fake2.mjs', '  fake.mjs']);
+  assert.ok(lines.length <= 5 && lines.every((l) => [...l].length <= TESTS_MAX_COLS), `5 lines, 76 columns: ${JSON.stringify(lines)}`);
+  assert.ok(lines.some((l) => l.includes('…')), 'a long name is cut with an ellipsis');
+  const sid2 = tSid();
+  tPlant(sid2, { command: `node ${'x'.repeat(120)}.mjs`, label: 'x', failed_names: ['one', 'two'] });
+  lines = tPrint(sid2);
+  assert.ok(lines.every((l) => [...l].length <= TESTS_MAX_COLS), 'a very long label still fits');
+});
+
+test('tests: a receipt shows load failures, signals and failed names from its own fields', () => {
+  const sid = tSid();
+  tPlant(sid, { counts: null, load_failed: true, load_failed_name: '/p/broken.test.mjs', failed_names: ['/p/broken.test.mjs'], exit: 1 });
+  assert.deepEqual(tPrint(sid).slice(1), ['  fake.mjs: count unknown (broken.test.mjs did not load), code not checked', '  breaks caught: no deliberate breaks yet']);
+  const sid2 = tSid();
+  tPlant(sid2, { counts: null, load_failed: true, exit: 1 });
+  assert.equal(tPrint(sid2)[1], '  fake.mjs: count unknown (a suite failed to run), code not checked');
+  const sid3 = tSid();
+  tPlant(sid3, { counts: null, exit: null, signal: 'SIGTERM' });
+  assert.deepEqual(tPrint(sid3).slice(1, 3), ['  fake.mjs: count unknown, code not checked', '    stopped by SIGTERM']);
+  const sid4 = tSid();
+  tPlant(sid4, { counts: { tests: 6, passed: 3, failed: 2, skipped: 1 }, failed_names: ['b one', 'b two'], exit: 1 });
+  assert.deepEqual(tPrint(sid4).slice(1, 3), ['  fake.mjs: 3 of 6 passed, 2 failed, 1 skipped, code not checked', '    first failed: b one']);
+});
+
+test('tests: only a well-formed receipt of this chat counts', () => {
+  const sid = tSid();
+  tPlant(sid, { session_id: 'someone-else' });
+  tPlant(sid, {}, { name: 'not-a-receipt-name.json' });
+  tPlant(sid, { counts: { tests: 3, passed: 3, failed: 1, skipped: 0 } }); // a total that does not add up: kept as "count unknown"
+  tPlant(sid, { command: '' });
+  tPlant(sid, { cwd: 'relative/path' });
+  tPlant(sid, { failed_names: ['1', '2', '3', '4', '5', '6'] });
+  tPlant(sid, { timed_out: 'no' });
+  tPlant(sid, {}, { raw: `${JSON.stringify(tReceipt(sid))}${' '.repeat(2 * 1024 * 1024 + 10)}` }); // over 2 MB
+  tPlant(sid, {}, { raw: '{ not json' });
+  assert.deepEqual(tPrint(sid), ['Tests: 1 run in this chat, built this job: count unknown', '  fake.mjs: count unknown, code not checked', '  breaks caught: no deliberate breaks yet'], 'one receipt survives, with no count');
+  assert.deepEqual(tPrint(tSid()), ['Tests: none run in this chat'], 'another chat sees none');
+  const target = path.join(T_HOME, `${sid}-real`), linked = tSid();
+  tPlant(`${sid}-real`, {});
+  try { fs.symlinkSync(target, path.join(T_HOME, linked), process.platform === 'win32' ? 'junction' : 'dir'); } catch { return; } // no link rights: nothing more to check here
+  const asLinked = JSON.parse(fs.readFileSync(path.join(target, fs.readdirSync(target).find((n) => n.endsWith('.json'))), 'utf8'));
+  fs.writeFileSync(path.join(target, fs.readdirSync(target).find((n) => n.endsWith('.json'))), JSON.stringify({ ...asLinked, session_id: linked }));
+  assert.deepEqual(tPrint(linked), ['Tests: none run in this chat'], 'a linked receipt folder is never followed');
+});
+
+test('tests: breaks caught and still to write come only from a mutation-report.json beside the code', () => {
+  const rep = fs.mkdtempSync(path.join(whereTmp, 'report-'));
+  const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
+  const lines = (report, guard) => {
+    const sid = tSid();
+    fs.writeFileSync(path.join(rep, 'mutation-report.json'), JSON.stringify(report));
+    if (guard !== undefined) fs.writeFileSync(path.join(rep, 'handoff-guard.mjs'), guard); else fs.rmSync(path.join(rep, 'handoff-guard.mjs'), { force: true });
+    tPlant(sid, { cwd: rep, command: 'node mutate.mjs' });
+    return tPrint(sid).slice(2);
+  };
+  assert.deepEqual(lines({ total: 10, killed: 10, full: true, survived: [] }), ['  breaks caught: 10 of 10, full suite', '  still to write (known): none listed; all 10 breaks were caught']);
+  assert.deepEqual(lines({ total: 10, killed: 8, full: false, survived: [{ name: 'a x' }, { name: 'b y' }] }), ['  breaks caught: 8 of 10, fast suite', '  still to write (known): 2 breaks got through: a x; b y']);
+  assert.equal(lines({ total: 10, killed: 9, full: true, survived: [{ name: 'a x' }] })[1], '  still to write (known): 1 break got through: a x');
+  assert.equal(lines({ total: 10, killed: 8, full: true, survived: [{ name: 'a x', explained: true }, { name: 'b y', explained: true }] })[1], '  still to write (known): none listed; 2 explained as harmless');
+  assert.equal(lines({ total: 10, killed: 10, full: true })[1], '  still to write (known): no list kept', 'no list in the report, so nothing is claimed');
+  assert.equal(lines({ total: 10, killed: 7, full: true, survived: [{ name: 'a x' }] })[1], '  still to write (known): no list kept', 'a list that does not add up is no list');
+  assert.equal(lines({ total: 3, killed: 4, full: true, survived: [] }).join('|'), '  breaks caught: no deliberate breaks yet', 'killed above total is no report');
+  assert.equal(lines({ total: 10, killed: 10, full: true, survived: [], guardSha256: sha('one') }, 'one')[0], '  breaks caught: 10 of 10, full suite, on this code');
+  assert.equal(lines({ total: 10, killed: 10, full: true, survived: [], guardSha256: sha('one') }, 'two')[0], '  breaks caught: 10 of 10, full suite, code changed since');
+  assert.equal(lines({ total: 10, killed: 10, full: true, survived: [], guardSha256: sha('one') })[0], '  breaks caught: 10 of 10, full suite', 'no guard file beside the report: no state is claimed');
+  fs.writeFileSync(path.join(rep, 'mutation-report.json'), '{ broken');
+  const sid = tSid();
+  tPlant(sid, { cwd: rep, command: 'node mutate.mjs' });
+  assert.equal(tPrint(sid)[2], '  breaks caught: no deliberate breaks yet');
+});
+
+test('tests: the gate sends a reply back once when the section is missing, and never when it matches', () => {
+  const work = tRepo(), sid = tSid();
+  tRun(sid, work);
+  const printed = tPrint(sid);
+  const missing = tGate(sid, []);
+  assert.match(missing?.reason || '', /^\[handoff-guard tests gate\] The HANDOFF block has no Tests section, but this chat ran tests\./);
+  assert.ok(!WHERE_GATE.test(missing.reason), 'the Where section is fine');
+  assert.ok(/node \S+handoff-guard\.mjs tests\b/.test(missing.reason) && missing.reason.includes('-- <command>') && missing.reason.includes('Tests: none run in this chat'), 'the reason names the commands');
+  assert.equal(tGate(sid, printed), null, 'the printed lines, pasted unchanged, pass');
+  assert.equal(tGate(sid, [], undefined, true), null, 'the second pass never blocks');
+  const different = tGate(sid, printed.map((l, i) => (i === 0 ? l.replace('count unknown', '+9 tests') : l)));
+  assert.match(different?.reason || '', /The Tests section differs from the test receipts\.\n {2}typed: Tests: 1 run in this chat, built this job: \+9 tests\n {2}want: {2}Tests: 1 run in this chat, built this job: count unknown\n/);
+  assert.match(tGate(sid, [...printed, '  breaks caught: 99 of 99'])?.reason || '', /want: {2}\(no line\)/, 'an extra typed line differs');
+  assert.match(tGate(sid, printed.slice(0, 2))?.reason || '', /typed: \(no line\)/, 'a missing line differs');
+  assert.match(tGate(sid, ['Tests: none run in this chat'])?.reason || '', /differs from the test receipts/, '"none run" is wrong when tests ran');
+});
+
+test('tests: with no tests run, a code file on the Files line needs the section, and a docs-only reply needs nothing', () => {
+  const sid = tSid();
+  const code = tGate(sid, [], ['src/auth.ts']);
+  assert.match(code?.reason || '', /^\[handoff-guard tests gate\] The HANDOFF block has no Tests section, and its Files line names code\./);
+  assert.equal(tGate(sid, ['Tests: none run in this chat'], ['src/auth.ts']), null, 'saying none ran passes');
+  assert.equal(tGate(sid, [], ['docs/x.md', 'README.md']), null, 'no tests and no code: no section');
+  assert.equal(tGate(sid, [], ['src/auth.ts'], true), null, 'the second pass never blocks');
+  assert.match(tGate(sid, ['Tests: 1 run in this chat, built this job: count unknown'], ['docs/x.md'])?.reason || '', /differs from the test receipts/, 'a typed section must match even for a docs-only reply');
+  const lowSid = tSid(); // a low count is never a reason to block
+  tPlant(lowSid, { counts: { tests: 1, passed: 0, failed: 1, skipped: 0 }, failed_names: ['only test'], exit: 1 });
+  assert.equal(tGate(lowSid, tPrint(lowSid)), null, 'a failing run, honestly typed, passes');
+  assert.equal(run('stop', { session_id: sid, cwd: proj, last_assistant_message: tReply([], ['src/auth.ts']) }), '', 'the stop mode prints nothing');
+});
+
+test('tests: "code not checked" on either side leaves the state out of the comparison', () => {
+  const work = tRepo(), sid = tSid();
+  gitT(work, 'config', 'filter.x.clean', 'cat');
+  tRun(sid, work); // the receipt says code not checked
+  const printed = tPrint(sid);
+  assert.equal(tGate(sid, printed.map((l) => l.replace(/, code not checked$/, ', on this code'))), null, 'a typed state is not held against a receipt that could not check');
+  assert.match(tGate(sid, printed.map((l) => l.replace('3 of 3', '2 of 3')))?.reason || '', /differs/, 'the rest of the line still has to match');
+  const sid2 = tSid();
+  const clean = tRepo();
+  tRun(sid2, clean);
+  const lines = tPrint(sid2);
+  assert.match(tGate(sid2, lines.map((l) => l.replace(/, on this code$/, ', code changed since')))?.reason || '', /differs/, 'a different checked state is a difference');
+});
+
+test('tests: the note stores the same lines and the runs', () => {
+  const work = tRepo(), sid = tSid();
+  assert.equal(run('stop', { session_id: sid, cwd: proj, last_assistant_message: tReply([]) }), '');
+  const find = () => { const base = path.join(WHERE_HOME, '.claude', 'handoff'); for (const d of fs.readdirSync(base)) { if (d.startsWith('_')) continue; const f = path.join(base, d, `${sid}.json`); if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8')); } return null; };
+  assert.equal(find().tests, null, 'no runs, no tests field');
+  tRun(sid, work);
+  run('stop', { session_id: sid, cwd: proj, last_assistant_message: tReply([]) });
+  const note = find();
+  assert.deepEqual(note.tests.lines, tPrint(sid));
+  assert.equal(note.tests.runs.length, 1);
+  assert.deepEqual([note.tests.runs[0].command, note.tests.runs[0].counts, note.tests.runs[0].state, note.tests.runs[0].exit, note.tests.runs[0].timed_out], ['node fake.mjs', { tests: 3, passed: 3, failed: 0, skipped: 0 }, 'same', 0, false]);
+  const sid2 = tSid();
+  for (let i = 0; i < 7; i++) tPlant(sid2, { command: `node fake${i}.mjs`, label: `fake${i}.mjs` });
+  assert.equal(run('stop', { session_id: sid2, cwd: proj, last_assistant_message: tReply([]) }), '');
+  const base = path.join(WHERE_HOME, '.claude', 'handoff');
+  let planted = null;
+  for (const d of fs.readdirSync(base)) { if (d.startsWith('_')) continue; const f = path.join(base, d, `${sid2}.json`); if (fs.existsSync(f)) planted = JSON.parse(fs.readFileSync(f, 'utf8')); }
+  assert.deepEqual(planted.tests.runs.map((r) => r.command), [2, 3, 4, 5, 6].map((i) => `node fake${i}.mjs`), 'the note keeps the five newest runs');
+});
+
+test('tests: a runner that is itself node --test still prints its summary, and another host never borrows the Claude session id', () => {
+  const work = tRepo(), sid = tSid();
+  fs.writeFileSync(path.join(work, 't.mjs'), "import test from 'node:test';\ntest('a', () => {});\ntest('b', () => {});\n");
+  tRun(sid, work, ['node', '--test', 't.mjs'], { NODE_TEST_CONTEXT: 'child-v8' });
+  assert.equal(tPrint(sid)[1].startsWith('  t.mjs: 2 of 2 passed'), true, 'the child reports to a terminal, not to a parent test run');
+  const e = { ...tNoSession(), CLAUDE_CODE_SESSION_ID: 'borrowed' };
+  const r = spawnSync(process.execPath, [SCRIPT, 'tests', '--host', 'codex'], { encoding: 'utf8', env: e, windowsHide: true });
+  assert.equal(r.status, 2, 'Codex has no such variable');
+  assert.equal(r.stdout, '');
+});
+
+test('tests: the test command refuses what the allow table does not list, saves nothing and exits 2', () => {
+  const work = tRepo(), sid = tSid();
+  for (const words of [['ls'], ['node', '-e', '1'], ['npm', 'exec', 'x'], ['git', 'branch']]) {
+    const r = tTest(sid, work, words);
+    assert.equal(r.status, 2, words.join(' '));
+    assert.match(r.stderr, /nothing run/);
+  }
+  const noSession = spawnSync(process.execPath, [SCRIPT, 'test', '--dir', work, '--', 'node', 'fake.mjs'], { encoding: 'utf8', env: tNoSession(), windowsHide: true });
+  assert.equal(noSession.status, 2);
+  assert.match(noSession.stderr, /no session id: pass --session <id>/);
+  const spaced = tTest(sid, work, ['node', 'a b.mjs']);
+  assert.equal(spaced.status, 2, 'a word with a space in it is refused');
+  const glued = tTest(sid, work, ['node', 'fake.mjs extra']);
+  assert.equal(glued.status, 2, 'one word that hides a second argument behind a space is refused, though the joined command would pass');
+  assert.match(glued.stderr, /nothing run/);
+  const noCut = spawnSync(process.execPath, [SCRIPT, 'test', '--session', sid, 'node', 'fake.mjs'], { encoding: 'utf8', env, cwd: work, windowsHide: true });
+  assert.equal(noCut.status, 2, 'no -- before the command');
+  assert.match(noCut.stderr, /usage: test \[--session <id>\] \[--dir <folder>\] -- <command>/);
+  assert.equal(fs.existsSync(path.join(T_HOME, sid)), false, 'a refusal saves no receipt');
+  assert.equal(tTest(sid, path.join(work, 'missing'), ['node', 'fake.mjs']).status, 2, 'a folder that is not there');
+  const printed = spawnSync(process.execPath, [SCRIPT, 'tests'], { encoding: 'utf8', env: tNoSession(), windowsHide: true });
+  assert.equal(printed.status, 2, 'tests with no session id prints nothing');
+  assert.equal(printed.stdout, '');
+  assert.equal(spawnSync(process.execPath, [SCRIPT, 'tests', '--bogus'], { encoding: 'utf8', env, windowsHide: true }).status, 2);
+  const viaEnv = spawnSync(process.execPath, [SCRIPT, 'tests'], { encoding: 'utf8', env: { ...tNoSession(), HANDOFF_GUARD_SESSION_ID: sid }, windowsHide: true });
+  assert.equal(viaEnv.stdout.trimEnd(), 'Tests: none run in this chat', 'the session id can come from HANDOFF_GUARD_SESSION_ID');
+});
+
+test('tests: the allow table lists the project\'s own test and check commands and refuses what could load other code', () => {
+  const allowed = ['npm test', 'npm t', 'npm run test:unit', 'yarn test', 'pnpm run check', 'npx vitest --run', 'npx vitest auth', 'npx jest --ci', 'npx tsc --noEmit', 'npx eslint src',
+    'node --test', 'node --test --test-reporter=spec', 'node --test handoff-guard.test.mjs', 'node --check a.mjs', 'node fake.mjs', 'git status', 'git diff --stat', 'git log -5',
+    'pytest -q tests', 'python -m pytest -q', 'python3 -m unittest', 'python x.py', 'go test ./...', 'go vet ./...', 'cargo test', 'cargo clippy', 'tsc --noEmit'];
+  for (const cmd of allowed) assert.equal(verifyCommandAllowed(cmd), null, `allowed: ${cmd}`);
+  const refused = ['ls', 'npm test --reporter=x', 'npm run env', 'npm run test extra', 'npm exec x', 'npm install', 'yarn dlx x', 'pnpm exec x', 'npx vitest ./x.test.js', 'npx vitest src/a', 'npx vitest @args',
+    'npx eslint --plugin=x', 'npx other', 'node -e 1', 'node --test --require=x', 'node --test-reporter=./evil.js', 'node --test --test-reporter=./evil.js', 'node ../x.mjs', 'node --import x a.mjs',
+    'git branch', 'git log -o x', 'git show HEAD:secret', 'git diff ../x', 'git -c x=y status', 'git diff --output=x', 'pytest -p evil', 'pytest -pevil', 'pytest ../x', 'pytest --rootdir=/x',
+    'python -c 1', 'python -m pytest -c cfg', 'python -m unittest -s../x', 'python x.sh', 'go build', 'go test -o x', 'go test ../x', 'go test -coverprofile=/x', 'cargo build',
+    'cargo test --manifest-path=x', 'cargo test --config x', 'tsc x.ts', 'tsc @opts', 'tsc --outDir=x', 'npm test; id', 'node a.mjs > out', 'node "a b.mjs"', 'echo $HOME', 'pytest tests;id', 'pytest tests&id', 'pytest tests|id', 'npx vitest --require x', ''];
+  for (const cmd of refused) assert.notEqual(verifyCommandAllowed(cmd), null, `refused: ${cmd || '(empty)'}`);
+  assert.deepEqual(verifyLaunch('node --test a.mjs', whereTmp), { command: process.execPath, args: ['--test', 'a.mjs'], shell: false }, 'node runs as the running node, with no shell');
+  const saved = process.env.PATH;
+  const empty = fs.mkdtempSync(path.join(whereTmp, 'empty-'));
+  process.env.PATH = empty;
+  try {
+    for (const cmd of ['pytest -q', 'go test', 'cargo test']) assert.ok(typeof verifyLaunch(cmd, whereTmp).skip === 'string', `${cmd} is skipped, never run through a shell`);
+  } finally { process.env.PATH = saved; }
+});
 
 test('where gate wiring (Claude Code): the check runs in the Stop hook Claude Code waits for, and one block carries both reasons', () => {
   const stops = JSON.parse(fs.readFileSync(path.join(path.dirname(SCRIPT), 'settings.fragment.json'), 'utf8')).hooks.Stop.flatMap((e) => e.hooks);

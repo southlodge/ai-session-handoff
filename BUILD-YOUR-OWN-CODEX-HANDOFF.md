@@ -69,8 +69,8 @@ without it the script behaves as the Claude Code version. The flag changes three
 | `codex-hooks.json`             | The four Codex hook entries, with a `__HANDOFF_GUARD__` placeholder for the path |
 | `install-codex.mjs`            | Copies the script into `~/.codex` and merges the hooks; dry run by default       |
 | `AGENTS.snippet.md`            | The recap convention, the handoff rules and the definition of done, for Codex    |
-| `handoff-guard.codex.test.mjs` | 22 tests for the Codex side, including every JSON shape the hooks print          |
-| `handoff-guard.test.mjs`       | 91 tests for the Claude Code side (run all three; they share one script)         |
+| `handoff-guard.codex.test.mjs` | 23 tests for the Codex side, including every JSON shape the hooks print          |
+| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side (run all three; they share one script)         |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)             |
 
 ---
@@ -173,6 +173,14 @@ Just before `Files:` the block carries the Where section: the lines `node ~/.cod
 <folder>` prints, pasted unchanged (`Where: none` for a chat that never touched git). The command wraps its lines
 at 76 columns on every tool, so they fit the Codex panel too.
 
+Between Where and `Files:` the block carries the Tests section (1 to 5 lines, each at most 76 columns): the lines
+`node ~/.codex/handoff-guard.mjs tests --host codex` prints, pasted unchanged, after the project's tests were run
+through `node ~/.codex/handoff-guard.mjs test --host codex -- <command>`. The `--host codex` matters: receipts
+are kept under `$CODEX_HOME/handoff/_tests`, not under `~/.claude`. Unlike Claude Code, Codex puts no session id
+in the environment that the guard reads, so when a command says it has no session id, add `--session <id>`
+(or set `HANDOFF_GUARD_SESSION_ID`) to the id the Stop hook receives. How a Codex chat learns that id is the one
+open question of this port.
+
 ### Phase 2: save a note (`Stop`, mode `stop`)
 
 Codex's `Stop` input includes `session_id`, `cwd`, `transcript_path` and `last_assistant_message`. The script
@@ -246,7 +254,10 @@ See section 5.
 
 The gate is the same code as on Claude Code. It holds the Where check, at any percentage and on the first pass
 only: it blocks once when the Where section is missing, differs from git, names more than 6 folders, or says
-`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). The docs check has two Codex differences.
+`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). The Tests check is the same too: once, at
+any percentage, it blocks when the Tests section is missing although tests ran or the `Files:` line names code, or
+when it differs from the receipts; it never runs a test, a low count never blocks, and a chat could still write a
+receipt by hand, so the receipts show what ran, not that it was honest. The docs check has two Codex differences.
 When the recap's bar is at 100%:
 
 - on every pass, each doc named in the docs step must have really changed, according to git;
@@ -338,7 +349,7 @@ cannot block or add context. It suits a desktop notification; leave the handoff 
 ## 6. Testing it properly
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 146 tests
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 167 tests
 node mutate.mjs                                                                               # proves the tests can fail
 ```
 
@@ -361,7 +372,7 @@ throwaway home folder and a throwaway git repo. They check:
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder and first checks that the unmutated
 copy passes all three test files; if it does not, it stops, because a "kill" against a copy that already fails
-proves nothing. It then applies 225 mutations (122 for the Where section and its check; 18 shared guards, four of them for the sign-off mark;
+proves nothing. It then applies 260 mutations (122 for the Where section and its check; 35 for the Tests section and its check; 18 shared guards, four of them for the sign-off mark;
 12 Codex guards; 1 Codex hooks guard; 5 Codex installer guards; 12 Claude installer guards; and the 55 Grok guards
 described in the Grok guide) and reports `KILLED` (a test failed, good; the line names it), `SURVIVED` (no test noticed, bad) or
 `MISSING` (the code it targets has changed; update the mutation). When you add a guard, add a mutation for it.

@@ -52,6 +52,9 @@ Steps:
 Where: repo shop, folder /home/you/shop
   branch feat/login-throttle
   last commit 3f2a91c04e, on GitHub · pull request: #12 open
+Tests: 2 runs in this chat, built this job: +4 tests
+  npm test: 41 of 41 passed, on this code
+  breaks caught: no deliberate breaks yet
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai
@@ -60,6 +63,15 @@ Files:
 The `Where:` lines say which repo, folder, branch and commit the chat worked in. The model never types them: it
 runs `handoff-guard.mjs where` and pastes what it prints, and at the end of each turn a hook asks git again and
 sends the reply back once if the section is missing or differs.
+
+The `Tests:` section (1 to 5 lines, each at most 76 columns) says which tests this chat ran, on which code and what
+they found. The model never types it either: it runs its tests through `handoff-guard.mjs test -- <command>`
+(the command runs unchanged, with no shell, and only common test and check commands are accepted), which saves a
+receipt, then pastes what `handoff-guard.mjs tests` prints. Counts come only from the runner's own summary, else
+the section says "count unknown"; failed tests are named; code is compared by content, not commit id. The hook
+never runs a test. It sends the reply back once if the section is missing although tests ran or `Files:` names
+code, or if it differs from the receipts. A low count never blocks, and `Tests: none run in this chat` passes.
+The limit: a chat could still write a receipt by hand, so the receipts show what ran, not that it was honest.
 
 The next chat you open in that folder is told, before you type anything:
 
@@ -84,8 +96,9 @@ which has one mode per hook. The five diagrams below show the mechanics; each on
 [assets/diagrams/](assets/diagrams/) that you can open at full size. The small Node scripts that draw them live in
 [assets/diagrams/src/](assets/diagrams/src/); `node assets/diagrams/src/build.mjs` regenerates all five, and
 `node assets/diagrams/src/build.mjs --theme dark` regenerates their dark twins (`*.dark.svg`), which GitHub shows
-instead when you view the page in a dark theme. The diagrams do not show the Where section yet: at the end of each
-turn the same hook that checks a 100% claim also asks git for the Where section's facts, on every tool.
+instead when you view the page in a dark theme. The diagrams do not show the Where or Tests sections yet: at the
+end of each turn the same hook that checks a 100% claim also asks git for the Where section's facts and compares
+the Tests section with this chat's receipts, on every tool.
 
 **1. One script, three tools.** The hook events each tool fires, the modes of the script they reach, the note
 files on disk and the one question the script asks git.
@@ -161,8 +174,8 @@ each tool and point back to it for the reasons.
 ## Check it before you install it
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 146 tests; never touches your real home folder
-node mutate.mjs --jobs 4                                                                      # 225 mutations, 4 at a time; every one must be KILLED
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 167 tests; never touches your real home folder
+node mutate.mjs --jobs 4                                                                      # 260 mutations, 4 at a time; every one must be KILLED
 ```
 
 Run all three test files even if you use only one tool: they share one script. The mutation run breaks each
@@ -220,9 +233,9 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 | `grok-hooks.json`               | Grok        | Hook entries for `~/.grok/hooks/handoff-guard.json` (the installer fills in the path)       |
 | `install-grok.mjs`              | Grok        | Copies the script, hooks file and rules file; dry run unless `--write`                      |
 | `GROK.snippet.md`               | Grok        | The recap convention and handoff rules, for `~/.grok/rules/`                                |
-| `handoff-guard.test.mjs`        | Claude Code | 91 tests, including the installer's merge into your own settings                            |
-| `handoff-guard.codex.test.mjs`  | Codex       | 22 tests, including every JSON shape Codex accepts                                          |
-| `handoff-guard.grok.test.mjs`   | Grok        | 32 tests: the Windows status line, the hand-off notice, the Stop recap gate and more        |
+| `handoff-guard.test.mjs`        | Claude Code | 111 tests, including the installer's merge into your own settings                            |
+| `handoff-guard.codex.test.mjs`  | Codex       | 23 tests, including every JSON shape Codex accepts                                          |
+| `handoff-guard.grok.test.mjs`   | Grok        | 33 tests: the Windows status line, the hand-off notice, the Stop recap gate and more        |
 | `mutate.mjs`                    | all three   | Breaks each guard in turn and checks that a test notices                                    |
 | `package.json`                  | all three   | `npm test` and `npm run mutate`; no dependencies                                            |
 | `.github/workflows/test.yml`    | all three   | Runs the tests on Ubuntu and Windows for Node 20, 22 and 24, and the mutation run on Ubuntu in 8 parts; rebuilds and checks the diagrams |
@@ -240,7 +253,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 
 ## Status
 
-Early public release. The layout is flat on purpose: it is the exact tree the 146 tests and 225 mutations were
+Early public release. The layout is flat on purpose: it is the exact tree the 167 tests and 260 mutations were
 proven on. A folder per tool is planned next, with the same proof re-run. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Where it came from

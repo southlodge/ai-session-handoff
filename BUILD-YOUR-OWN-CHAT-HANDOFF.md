@@ -61,10 +61,11 @@ the work moves, and **check** the summary's claims.
 ```text
  every reply ─────▶ Stop hook (async) ─▶ ~/.claude/handoff/<project>/<session>.json   ← "the note"
                     Stop hook (sync)  ─▶ completion gate: a Where section that is
-                                         missing or differs from git, a 100% claim
-                                         with no docs or memory step, or a doc that
-                                         git says did not change? → block once,
-                                         Claude must fix it
+                                         missing or differs from git, a Tests section
+                                         that is missing or differs from the test
+                                         receipts, a 100% claim with no docs or
+                                         memory step, or a doc that git says did not
+                                         change? → block once, Claude must fix it
 
  new chat ────────▶ SessionStart hook ─▶ reads the notes ─▶ short list for you,
                                                             full notes for Claude
@@ -98,18 +99,19 @@ Everything is stored as small JSON files under `~/.claude/handoff/`, one folder 
 
 | File                             | What it does                                                                                                                                                                   |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `handoff-guard.mjs`              | The script: 8 hook modes and 5 commands, 1,036 lines, Node built-ins only (`posttool` and `notes` are used only by Grok)                                                       |
-| `handoff-guard.test.mjs`         | 91 tests; each runs in a throwaway home folder and a throwaway git repo                                                                                                        |
+| `handoff-guard.mjs`              | The script: 8 hook modes and 7 commands, about 1,900 lines, Node built-ins only (`posttool` and `notes` are used only by Grok)                                                       |
+| `handoff-guard.test.mjs`         | 111 tests; each runs in a throwaway home folder and a throwaway git repo                                                                                                        |
 | `mutate.mjs`                     | Breaks each guard in turn and checks that a test notices (section 7)                                                                                                           |
 | `install-claude.mjs`             | The installer: copies the script and merges the two files below into your `~/.claude`; a dry run unless you add `--write` (section 4)                                          |
 | `settings.fragment.json`         | The hook and status line entries to merge into `~/.claude/settings.json`                                                                                                       |
 | `CLAUDE.snippet.md`              | The recap convention, the definition of done, and compaction instructions                                                                                                      |
 | `BUILD-YOUR-OWN-CHAT-HANDOFF.md` | This guide                                                                                                                                                                     |
 | `README.md`                      | A one-page index of the kit                                                                                                                                                    |
-| Codex files                      | `BUILD-YOUR-OWN-CODEX-HANDOFF.md`, `codex-hooks.json`, `install-codex.mjs`, `AGENTS.snippet.md` and `handoff-guard.codex.test.mjs` (22 tests). Claude Code does not need them. |
-| Grok files                       | `BUILD-YOUR-OWN-GROK-HANDOFF.md`, `grok-hooks.json`, `install-grok.mjs`, `GROK.snippet.md` and `handoff-guard.grok.test.mjs` (32 tests). Claude Code does not need them.       |
+| Codex files                      | `BUILD-YOUR-OWN-CODEX-HANDOFF.md`, `codex-hooks.json`, `install-codex.mjs`, `AGENTS.snippet.md` and `handoff-guard.codex.test.mjs` (23 tests). Claude Code does not need them. |
+| Grok files                       | `BUILD-YOUR-OWN-GROK-HANDOFF.md`, `grok-hooks.json`, `install-grok.mjs`, `GROK.snippet.md` and `handoff-guard.grok.test.mjs` (33 tests). Claude Code does not need them.       |
 
-The commands Claude Code uses are `where` (run by Claude for every recap, phases 1 and 7), `takeover` and
+The commands Claude Code uses are `where` (run by Claude for every recap, phases 1 and 7), `test` and `tests`
+(run by Claude to run the project's tests and print the Tests section, phases 1 and 7), `takeover` and
 `resume-here` (run by Claude, phase 5) and `list`, which you run yourself to see this folder's notes without
 opening a chat: `node ~/.claude/handoff-guard.mjs list`.
 
@@ -208,6 +210,9 @@ Steps:
 Where: repo shop, folder /home/you/shop
   branch feat/login-throttle
   last commit 3f2a91c04e, on GitHub · pull request: #12 open
+Tests: 2 runs in this chat, built this job: +4 tests
+  npm test: 41 of 41 passed, on this code
+  breaks caught: no deliberate breaks yet
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai
@@ -223,6 +228,7 @@ Every rule in the convention exists for a reason:
 | A specific title of 8 to 20 words                         | It is the note's name in the menu. "handoff fixes" means nothing a week later; "Login rate limit: per-IP throttle, lockout tests and docs" does. |
 | `ETA:`                                                    | Helps you choose which chat to resume.                                                                                                           |
 | `Where:` lines printed by the `where` command             | Tells the next chat where the work is. Claude pastes them, never types them; phase 7 checks them against git.                                    |
+| `Tests:` lines printed by the `tests` command (1 to 5 lines, each at most 76 columns) | Tells the next chat which tests ran, on which code, and what they found. Claude runs its tests through the `test` command, which saves a receipt, then pastes what `tests` prints, never types it; phase 7 compares it with the receipts. |
 | Lines no wider than 80 characters                         | Readable in narrow side panels without scrolling sideways.                                                                                       |
 | The last line ends with the Southlodge sign-off           | Branding, pushed right to column 80. The script strips it before it reads the block; delete it from the snippet to leave it out.                 |
 | At most 12 steps                                          | Long lists get cut off in menus; group small steps.                                                                                              |
@@ -411,7 +417,7 @@ numbers that came from tool output.
 
 ### Phase 7: the completion gate
 
-**Goal:** a recap's Where section must match git, and a recap that says 100% is accepted only when the documents
+**Goal:** a recap's Where section must match git, its Tests section must match the test receipts, and a recap that says 100% is accepted only when the documents
 describing the work were really updated.
 
 **Hook:** a **second** `Stop` entry, without `async`. It has to be synchronous, because only a synchronous hook
@@ -429,6 +435,12 @@ Use that flag to avoid an endless loop.
    Block once, with the exact `where` command to run, when the section is missing, when a line differs from
    git, when it names more than 6 folders, or when it says `Where: none` beside a ticked commit. A folder git
    does not answer for within 4 seconds is skipped ("cannot verify"), never reported as different.
+   **The Tests check, in the same place and with the same once-only rule.** It compares the typed `Tests:`
+   section with this chat's test receipts and never runs a test. It blocks once in three cases: the section is
+   missing although tests ran in this chat; the section is missing while the `Files:` line names code; or the
+   section differs from what the receipts give (the message shows the typed line and the wanted line). A low
+   count never blocks, `Tests: none run in this chat` passes, and a reply that ran no tests and names no code
+   needs no section. Where, Tests and the docs reminder ride in one message when more than one blocks.
 2. Stops there unless the recap's bar is at 100%.
 3. **Every pass:** if the docs step names files, each named file must have changed according to git. A file
    counts as changed if it is new, if it was edited by more than whitespace, or if it was changed by a commit
@@ -447,6 +459,17 @@ Three tricks the gate defends against, all found by trying to fool it:
 - **Typed Where lines.** A model that writes plausible lines instead of running the command is caught, because
   the gate asks git itself. The pull-request clause is the one part it does not compare: that needs the network.
 
+- **Typed Tests lines.** The same defence, with receipts in place of git. The `test` command runs the
+  project's own test or check command unchanged (one program and its arguments, started without a shell, and
+  only from a short allow table: `npm`, `yarn`, `pnpm`, `npx`, `node`, `git`, `pytest`, `python`, `go`, `cargo`
+  and `tsc`, with strict rules for their flags and paths) and saves a receipt under
+  `~/.claude/handoff/_tests/<session>/`: the command, the folder, the counts, up to five failed test names, a
+  content fingerprint of the code, the times, and the exit code, time-limit or signal. Counts come only from the
+  runner's own summary line (node, vitest, jest, pytest, cargo); anything else says "count unknown", never "0 of
+  0". The code is compared by content, not by commit id, so committing exactly the tested work stays "on this
+  code", an edit afterwards reads "code changed since", and a run on uncommitted work says so. Only this chat's
+  receipts count. The limit, stated plainly: a chat could still write a receipt file by hand. The receipts show
+  what ran, not that it was honest; the check catches a typed section that differs from them, not a forged one.
 - **Whitespace edits.** `echo " " >> docs/plan.md` makes git report the file as modified. The kit re-checks
   modified files with `git diff --ignore-all-space --ignore-blank-lines` and counts only real changes.
 - **"None affected" in brackets.** `✓ planning docs updated: docs/fake.md (none affected)` would skip the check
@@ -486,6 +509,12 @@ Hooks run on every chat, on text you do not fully control. Check each of these:
       prints from the last known copy and says so. An address written `ext://` is not of that form and does
       reach git; there `protocol.ext.allow=never` on git's command line is what stops the remote helper, so
       keep that switch even with the address check in place.
+- [ ] **A test command is not a shell.** `test` splits the command on spaces and starts one program with its
+      arguments (no shell, so nothing expands, chains or redirects), refuses anything outside its allow table
+      before it starts it (exit 2, "nothing run"), runs it in a folder git can answer for, gives it a time
+      limit, and kills the whole process group when that limit or an interrupt arrives. Node's own test-runner
+      variable is removed from the child so a nested run prints a summary. The standard modules the Tests code
+      needs are loaded on first use, not at start-up, so every hook run stays fast.
 - [ ] **No recursion.** If you extend the script to start `claude` itself (for example, to name a chat with a
       small model), set an environment variable such as `HANDOFF_GUARD_CHILD=1` on the child and exit early when
       it is set. Otherwise the child's hooks run the parent's hooks, over and over.
@@ -657,12 +686,12 @@ The kit's tests show the approach:
 
 Then **prove the tests can fail.** A check that can never fire looks exactly like a check that works. For each
 guard, delete it or flip it, run the tests, and confirm at least one fails. This is called mutation testing. The
-kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 225 in all
+kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 260 in all
 (these 10, one for the transcript token reader, three for file names with non-ASCII letters, four for the sign-off
-mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok and 122 for the Where section and its check). The 71 before the 2026-10-30 Grok round were killed
+mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok, 122 for the Where section and its check and 35 for the Tests section and its check). The 71 before the 2026-10-30 Grok round were killed
 on Windows 11 and on Ubuntu 26.04 (Node 22); the 14 added that round were each proven killed on a throwaway
 copy; the full 85-mutant release run on 2026-10-30 killed 85/85 on Ubuntu 26.04 (Node 22) and, on Windows 11
-(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test). The Where round added tests (now 145) and mutations (now 224). On Ubuntu 26.04 (Node 22) the full run killed 216 of the 223 it could measure there; the 7 it missed were gaps in the tests, not in the guards. New and sharper tests then killed the 6 that Linux can see, and the 7th was marked Windows-only, because it breaks a guard only Windows has. On Windows 11 (Node 24) the 2 Windows-only mutations and all 7 were killed. Every one of the 224 has now been killed on the system where its guard runs; a full Windows run of all 224 on this kit state has not been done. A later fix added one test (now 146) and one mutation (now 225). The switch `protocol.ext.allow=never` had had no mutation, on the belief that the address check kept every folder from reaching it; an address written `ext://` does reach it, and the new test kills the mutation that drops it (Windows 11, Node 24, on a throwaway copy of the kit; CI measures it on Ubuntu).
+(Node 24), 84 in the full run plus the repaired 85th proven killed on a throwaway copy of the same kit state. The round for gaps 88 and 89 (our finding numbers; the matching tests carry them) (2026-10-30 evening) added 2 tests (66) and 2 mutations (87); those two and the one repaired hand-back mutation were each proven killed on a throwaway copy, every from-string was checked to match exactly once, and the full 87-mutant release run on 2026-10-31 killed 87/87 on both Windows 11 (Node 24, 39 min) and Ubuntu 26.04 (Node 22, 56 min), exit 0, after the run itself found a parse error in the shipped list, fixed as gap 90 (`--list` self-check + a 67th test). The Where round added tests (now 145) and mutations (now 224). On Ubuntu 26.04 (Node 22) the full run killed 216 of the 223 it could measure there; the 7 it missed were gaps in the tests, not in the guards. New and sharper tests then killed the 6 that Linux can see, and the 7th was marked Windows-only, because it breaks a guard only Windows has. On Windows 11 (Node 24) the 2 Windows-only mutations and all 7 were killed. Every one of the 224 has now been killed on the system where its guard runs; a full Windows run of all 224 on this kit state has not been done. A later fix added one test (now 146) and one mutation (now 225). The Tests section then added 35 mutations (now 260) and 21 tests (now 167). Those 35 were run on their own, on Windows 11 (Node 24), and all 35 were killed; a 36th, a timed-out run that exits 0, cannot differ on Windows and was dropped. They have not been run in the full 260-mutant run, nor on Linux. The switch `protocol.ext.allow=never` had had no mutation, on the belief that the address check kept every folder from reaching it; an address written `ext://` does reach it, and the new test kills the mutation that drops it (Windows 11, Node 24, on a throwaway copy of the kit; CI measures it on Ubuntu).
 
 | Mutation                              | Caught by                                   |
 | ------------------------------------- | ------------------------------------------- |

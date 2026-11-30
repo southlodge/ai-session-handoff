@@ -87,9 +87,9 @@ Every Grok hook command ends with `--host grok`. The flag changes four things:
 | `grok-hooks.json`              | The Grok hook entries, with a `__HANDOFF_GUARD__` placeholder for the script's path        |
 | `GROK.snippet.md`              | The recap convention, the handoff rules and the definition of done, for Grok               |
 | `install-grok.mjs`             | Copies the script, the hooks file and the rules file into `~/.grok`; dry run by default    |
-| `handoff-guard.grok.test.mjs`  | 32 tests for the Grok side                                                                 |
-| `handoff-guard.test.mjs`       | 91 tests for the Claude Code side                                                          |
-| `handoff-guard.codex.test.mjs` | 22 tests for the Codex side (run all three; they share one script)                         |
+| `handoff-guard.grok.test.mjs`  | 33 tests for the Grok side                                                                 |
+| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side                                                          |
+| `handoff-guard.codex.test.mjs` | 23 tests for the Codex side (run all three; they share one script)                         |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)                       |
 
 ---
@@ -234,6 +234,13 @@ Just before `Files:` the block carries the Where section: the lines the guard's 
 prints, pasted unchanged (`Where: none` for a chat that never touched git). The installer writes the guard's
 absolute path into the rule, so the model runs the installed copy.
 
+Between Where and `Files:` the block carries the Tests section (1 to 5 lines, each at most 76 columns): the lines
+the guard's `tests --host grok` command prints, pasted unchanged, after the project's tests were run through the
+guard's `test --host grok -- <command>` command. The `--host grok` matters: receipts are kept under
+`$GROK_HOME/handoff/_tests`, not under `~/.claude`. Grok puts no session id in the environment that the guard
+reads, so when a command says it has no session id, add `--session <id>` (or set `HANDOFF_GUARD_SESSION_ID`) to
+the id the Stop hook receives. How a Grok chat learns that id is the one open question of this port.
+
 ### Phase 2: save a note (`Stop`, mode `stop`)
 
 Grok's `Stop` input has `sessionId`, `cwd`, `reason`, `stopHookActive` and `lastAssistantMessage`. The script
@@ -355,7 +362,10 @@ The trace log records the field names it received (`keys=…`), so you can see w
 
 The gate is the same code as on Claude Code. It holds the Where check, at any percentage and on the first pass
 only: it blocks once when the Where section is missing, differs from git, names more than 6 folders, or says
-`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). When the recap's bar is at 100%:
+`Where: none` beside a ticked commit (phase 7 of the Claude Code guide). The Tests check is the same too: once, at
+any percentage, it blocks when the Tests section is missing although tests ran or the `Files:` line names code, or
+when it differs from the receipts; it never runs a test, a low count never blocks, and a chat could still write a
+receipt by hand, so the receipts show what ran, not that it was honest. When the recap's bar is at 100%:
 
 - on every pass, each doc named in the docs step must have really changed, according to git;
 - on the first pass only, a missing docs step or memory step blocks once with a reminder; when the Where check
@@ -425,7 +435,7 @@ and `PostCompact` always re-attaches the chat's own recap.
 ## 6. Testing it properly
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 146 tests
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 167 tests
 node mutate.mjs                                                                               # proves they can fail
 ```
 
@@ -463,7 +473,7 @@ a throwaway home folder and a throwaway git repo. They check:
   quotes; off Windows there is no `.cmd` and the status line is the quoted node call.
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder, checks that the unmutated copy
-passes all three test files, then applies 225 mutations (122 for the Where section and its check; 18 shared guards, four of them for the
+passes all three test files, then applies 260 mutations (122 for the Where section and its check; 35 for the Tests section and its check; 18 shared guards, four of them for the
 sign-off mark; 12 Codex guards; 1 Codex hooks guard; 42 Grok guards; 3 Grok hook-file guards; and 5 Codex, 10
 Grok and 12 Claude installer guards). Each must be `KILLED` (a test failed). `SURVIVED` means no test
 noticed; `MISSING` means the code it targets has changed. The claim when tool calls finish at once is covered
