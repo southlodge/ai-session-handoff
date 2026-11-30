@@ -70,7 +70,7 @@ without it the script behaves as the Claude Code version. The flag changes three
 | `install-codex.mjs`            | Copies the script into `~/.codex` and merges the hooks; dry run by default       |
 | `AGENTS.snippet.md`            | The recap convention, the handoff rules and the definition of done, for Codex    |
 | `handoff-guard.codex.test.mjs` | 23 tests for the Codex side, including every JSON shape the hooks print          |
-| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side (run all three; they share one script)         |
+| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side (run all three; they share one script)        |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)             |
 
 ---

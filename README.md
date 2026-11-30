@@ -223,7 +223,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 
 | File                            | For         | What it does                                                                                |
 | ------------------------------- | ----------- | ------------------------------------------------------------------------------------------- |
-| `handoff-guard.mjs`             | all three   | The script: one mode per hook, plus `takeover`, `resume-here`, `list`, `notes` and `where`  |
+| `handoff-guard.mjs`             | all three   | The script: one mode per hook, plus `takeover`, `resume-here`, `list`, `notes`, `where`, `test` and `tests` |
 | `settings.fragment.json`        | Claude Code | Hook and status line entries to merge into `~/.claude/settings.json`                        |
 | `CLAUDE.snippet.md`             | Claude Code | The recap convention, definition of done and compaction instructions                        |
 | `install-claude.mjs`            | Claude Code | Copies the script, merges the hooks and adds the convention; dry run unless `--write`       |
@@ -233,7 +233,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 | `grok-hooks.json`               | Grok        | Hook entries for `~/.grok/hooks/handoff-guard.json` (the installer fills in the path)       |
 | `install-grok.mjs`              | Grok        | Copies the script, hooks file and rules file; dry run unless `--write`                      |
 | `GROK.snippet.md`               | Grok        | The recap convention and handoff rules, for `~/.grok/rules/`                                |
-| `handoff-guard.test.mjs`        | Claude Code | 111 tests, including the installer's merge into your own settings                            |
+| `handoff-guard.test.mjs`        | Claude Code | 111 tests, including the installer's merge into your own settings                           |
 | `handoff-guard.codex.test.mjs`  | Codex       | 23 tests, including every JSON shape Codex accepts                                          |
 | `handoff-guard.grok.test.mjs`   | Grok        | 33 tests: the Windows status line, the hand-off notice, the Stop recap gate and more        |
 | `mutate.mjs`                    | all three   | Breaks each guard in turn and checks that a test notices                                    |

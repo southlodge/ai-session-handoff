@@ -88,7 +88,7 @@ Every Grok hook command ends with `--host grok`. The flag changes four things:
 | `GROK.snippet.md`              | The recap convention, the handoff rules and the definition of done, for Grok               |
 | `install-grok.mjs`             | Copies the script, the hooks file and the rules file into `~/.grok`; dry run by default    |
 | `handoff-guard.grok.test.mjs`  | 33 tests for the Grok side                                                                 |
-| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side                                                          |
+| `handoff-guard.test.mjs`       | 111 tests for the Claude Code side                                                         |
 | `handoff-guard.codex.test.mjs` | 23 tests for the Codex side (run all three; they share one script)                         |
 | `mutate.mjs`                   | Breaks each guard in turn and checks that a test notices (section 6)                       |
 
