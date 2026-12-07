@@ -1736,7 +1736,13 @@ function verifyCommandAllowed(cmd) {
       const okFlags = ['--test', '--test-only', '--test-force-exit', '--check'];
       const okFlagPrefixes = ['--test-name-pattern=', '--test-concurrency='];
       const TEST_REPORTER_NAMES = ['tap', 'spec', 'dot', 'junit', 'lcov']; // any other --test-reporter value is a module node would load and run
-      const badFlag = rest.find((t) => {
+      // In the bare `node <script> …` form every later word is the SCRIPT's own argument: node reads its own options
+      // only BEFORE the script path, so `node mutate.mjs --jobs 4 --require ./x.cjs` hands all four words to
+      // mutate.mjs and node loads nothing. That form has no node options at all (rest[0] is the script), so only the
+      // --test and --check forms are scanned. (Before this, the scan read every word, so `node mutate.mjs --jobs 4`
+      // was refused as "node flag not allowed: --jobs".) The path check above still reads every word.
+      const nodeOwnWords = isScriptPath(rest[0]) ? [] : rest;
+      const badFlag = nodeOwnWords.find((t) => {
         if (!t.startsWith('-')) return false;
         if (okFlags.includes(t) || startsWithAny(t, okFlagPrefixes)) return false;
         if (t.startsWith('--test-reporter=')) return !TEST_REPORTER_NAMES.includes(t.slice('--test-reporter='.length));

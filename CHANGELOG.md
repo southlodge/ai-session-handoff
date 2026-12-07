@@ -15,7 +15,11 @@ All notable changes to this project are recorded here. The format follows
   come only from the runner's own summary, else "count unknown"; failed tests are named; code state is compared by
   content, so an unchanged tree reads "on this code" whatever the commit id; only this chat's runs count. Receipts
   are kept under the tool's hand-off folder (`_tests`), at most 50 per chat. Pass `--host codex` or `--host grok`,
-  and `--session <id>` where the tool gives the script no session id.
+  and `--session <id>` where the tool gives the script no session id. In `node <script> …` every word after the
+  script's path is the script's own (node reads its options only before the path), so `node mutate.mjs --jobs 4`
+  runs as typed; node's own options are checked only in the `--test` and `--check` forms. A test now shows on every
+  system that no shell starts the command: a word starting with `#`, which a POSIX shell reads as a comment,
+  reaches the script as typed.
 - The Tests check. At the end of each turn `complete-check` sends the reply back once when the section is missing
   although tests ran, missing while `Files:` names code, or different from the receipts. It never runs a test, a
   low count never blocks, and `Tests: none run in this chat` passes. When the Where or docs check blocks on the

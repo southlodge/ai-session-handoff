@@ -174,8 +174,8 @@ each tool and point back to it for the reasons.
 ## Check it before you install it
 
 ```sh
-node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 167 tests; never touches your real home folder
-node mutate.mjs --jobs 4                                                                      # 260 mutations, 4 at a time; every one must be KILLED
+node --test handoff-guard.test.mjs handoff-guard.codex.test.mjs handoff-guard.grok.test.mjs   # 169 tests; never touches your real home folder
+node mutate.mjs --jobs 4                                                                      # 261 mutations, 4 at a time; every one must be KILLED
 ```
 
 Run all three test files even if you use only one tool: they share one script. The mutation run breaks each
@@ -253,7 +253,7 @@ documented hook events and JSON shapes; if a tool changes those, the tests here 
 
 ## Status
 
-Early public release. The layout is flat on purpose: it is the exact tree the 167 tests and 260 mutations were
+Early public release. The layout is flat on purpose: it is the exact tree the 169 tests and 261 mutations were
 proven on. A folder per tool is planned next, with the same proof re-run. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Where it came from

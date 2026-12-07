@@ -874,6 +874,40 @@ test('tests: the allow table lists the project\'s own test and check commands an
   } finally { process.env.PATH = saved; }
 });
 
+test('tests: a script\'s own words after its path reach the script, node loads nothing from them, and the --test and --check forms are still checked', () => {
+  // node reads its own options only BEFORE the script path; everything after it is the script's process.argv. The
+  // check once read every word as a node option, so `node mutate.mjs --jobs 4` was refused as "node flag not allowed".
+  for (const cmd of ['node fake.mjs --jobs 4', 'node mutate.mjs --jobs 4 --shard 2/4', 'node fake.mjs --require ./y.cjs']) {
+    assert.equal(verifyCommandAllowed(cmd), null, `a script's own words are allowed: ${cmd}`);
+  }
+  for (const cmd of ['node --test a.test.mjs --require ./y.cjs', 'node --check a.mjs --import ./y.mjs', 'node --test --jobs 4', 'node fake.mjs --out ../../x']) {
+    assert.notEqual(verifyCommandAllowed(cmd), null, `still refused: ${cmd}`);
+  }
+  const work = tRepo(), sid = tSid();
+  fs.writeFileSync(path.join(work, 'probe.mjs'), "import fs from 'node:fs';\nfs.writeFileSync('argv.json', JSON.stringify(process.argv.slice(2)));\n");
+  fs.writeFileSync(path.join(work, 'evil.cjs'), "require('fs').writeFileSync('EVIL-LOADED', '1');\n");
+  const r = tTest(sid, work, ['node', 'probe.mjs', '--jobs', '4', '--require', './evil.cjs']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(work, 'argv.json'), 'utf8')), ['--jobs', '4', '--require', './evil.cjs'], 'the script got its own words');
+  assert.equal(fs.existsSync(path.join(work, 'EVIL-LOADED')), false, 'node never loaded the module named after the script');
+  const saved = fs.readdirSync(path.join(T_HOME, sid));
+  assert.equal(saved.length, 1, 'one receipt');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(T_HOME, sid, saved[0]), 'utf8')).command, 'node probe.mjs --jobs 4 --require ./evil.cjs', 'the run has its receipt');
+});
+
+test('tests: the command starts with no shell, so a word a POSIX shell reads as a comment still reaches the script', () => {
+  // Every word is one argument and no shell ever sees the line. The characters a shell expands, chains or redirects are
+  // refused outright, but `#` is allowed, and a POSIX shell reads a word that starts with it as the start of a comment:
+  // through a shell the script would get no words at all. (cmd.exe gives `#` no meaning; on Windows a shell start
+  // fails anyway when node's own path has a space in it, as in the default install folder.)
+  assert.equal(verifyCommandAllowed('node probe.mjs #x y#z'), null, 'a word with # in it is allowed');
+  const work = tRepo(), sid = tSid();
+  fs.writeFileSync(path.join(work, 'probe.mjs'), "import fs from 'node:fs';\nfs.writeFileSync('argv.json', JSON.stringify(process.argv.slice(2)));\n");
+  const r = tTest(sid, work, ['node', 'probe.mjs', '#x', 'y#z']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(work, 'argv.json'), 'utf8')), ['#x', 'y#z'], 'both words reached the script as typed');
+});
+
 test('where gate wiring (Claude Code): the check runs in the Stop hook Claude Code waits for, and one block carries both reasons', () => {
   const stops = JSON.parse(fs.readFileSync(path.join(path.dirname(SCRIPT), 'settings.fragment.json'), 'utf8')).hooks.Stop.flatMap((e) => e.hooks);
   const modeOf = (h) => h.command.split(' ').at(-1);

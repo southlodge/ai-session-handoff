@@ -310,6 +310,7 @@ const mutations = [
   ['tests: the note drops the test lines (note)', G, 'lines: testsLines(receipts),', 'lines: [],'],
   ['tests: the note keeps every run (note)', G, 'receipts.slice(-5).map', 'receipts.slice(-50).map'],
   ['tests: the session id may come from a guess (session)', G, "HOST === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID", "HOST ? process.env.CLAUDE_CODE_SESSION_ID"],
+  ["tests: a script's own words after its path are read as node flags (allow)", G, 'const nodeOwnWords = isScriptPath(rest[0]) ? [] : rest;', 'const nodeOwnWords = rest;'],
     ];
 
 // --list: load this file and check that every `from` matches its file exactly once, without running the tests.
