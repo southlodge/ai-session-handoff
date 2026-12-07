@@ -311,6 +311,7 @@ const mutations = [
   ['tests: the note keeps every run (note)', G, 'receipts.slice(-5).map', 'receipts.slice(-50).map'],
   ['tests: the session id may come from a guess (session)', G, "HOST === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID", "HOST ? process.env.CLAUDE_CODE_SESSION_ID"],
   ["tests: a script's own words after its path are read as node flags (allow)", G, 'const nodeOwnWords = isScriptPath(rest[0]) ? [] : rest;', 'const nodeOwnWords = rest;'],
+  ['complete-check: a spaces-only edit counts as a real edit (the whitespace options are dropped)', G, "lines([...args, '--ignore-all-space', '--ignore-blank-lines', '--numstat', '--no-renames'])", "lines([...args, '--numstat', '--no-renames'])"],
     ];
 
 // --list: load this file and check that every `from` matches its file exactly once, without running the tests.

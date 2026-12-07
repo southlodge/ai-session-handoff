@@ -686,8 +686,8 @@ The kit's tests show the approach:
 
 Then **prove the tests can fail.** A check that can never fire looks exactly like a check that works. For each
 guard, delete it or flip it, run the tests, and confirm at least one fails. This is called mutation testing. The
-kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 261 in all
-(these 10, one for the transcript token reader, three for file names with non-ASCII letters, four for the sign-off
+kit was checked this way. The 10 mutations below cover the Claude Code guards; `mutate.mjs` runs 262 in all
+(these 10, one more for whitespace-only edits, one for the transcript token reader, three for file names with non-ASCII letters, four for the sign-off
 mark, 12 for the Claude installer, 12 for the Codex host, 1 for the Codex hooks, 5 for the Codex installer, 55 for Grok, 122 for the Where section and its check and 36 for the Tests section and its check). The 71 before the 2026-10-30 Grok round were killed
 on Windows 11 and on Ubuntu 26.04 (Node 22); the 14 added that round were each proven killed on a throwaway
 copy; the full 85-mutant release run on 2026-10-30 killed 85/85 on Ubuntu 26.04 (Node 22) and, on Windows 11

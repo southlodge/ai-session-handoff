@@ -473,7 +473,7 @@ a throwaway home folder and a throwaway git repo. They check:
   quotes; off Windows there is no `.cmd` and the status line is the quoted node call.
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder, checks that the unmutated copy
-passes all three test files, then applies 261 mutations (122 for the Where section and its check; 36 for the Tests section and its check; 18 shared guards, four of them for the
+passes all three test files, then applies 262 mutations (122 for the Where section and its check; 36 for the Tests section and its check; 19 shared guards, four of them for the
 sign-off mark; 12 Codex guards; 1 Codex hooks guard; 42 Grok guards; 3 Grok hook-file guards; and 5 Codex, 10
 Grok and 12 Claude installer guards). Each must be `KILLED` (a test failed). `SURVIVED` means no test
 noticed; `MISSING` means the code it targets has changed. The claim when tool calls finish at once is covered

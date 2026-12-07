@@ -67,7 +67,14 @@ All notable changes to this project are recorded here. The format follows
   it out of the count, so it is measured by a run on Windows.
 - The tests remove their temporary folders when they finish, and the mutation run gives each copy its own
   temporary folder and removes it with the copy. Before, a long run could fill the disk.
-- 146 tests (was 75) and 225 mutations (was 103).
+- 169 tests (was 75) and 262 mutations (was 103).
+
+### Fixed
+
+- On an older git a spaces-only edit no longer counts as a real edit in the docs check. Git 2.39 lists a file
+  under `--name-only` even when the whitespace options leave nothing of its edit, so the check now reads
+  `--numstat`, which leaves that file out on old and new git alike. Found by running the tests on Debian with
+  git 2.39.5, where the whitespace test failed; one more mutation drops the whitespace options.
 
 ## [0.1.0] - 2026-11-19
 

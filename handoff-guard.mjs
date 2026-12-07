@@ -394,10 +394,11 @@ function changedFiles(cwd, shas, ignore = new Set()) {
   const status = git(cwd, ['status', '--porcelain', '--untracked-files=all']);
   if (status === null) return null;
   const lines = (args) => (git(cwd, args) || '').split('\n').map((f) => f.trim()).filter(Boolean);
-  const realEdits = new Set([
-    ...lines(['diff', '--ignore-all-space', '--ignore-blank-lines', '--name-only']),
-    ...lines(['diff', '--cached', '--ignore-all-space', '--ignore-blank-lines', '--name-only']),
-  ]);
+  // --numstat, not --name-only: an older git (2.39 for one) lists a file under --name-only even when the whitespace options
+  // leave nothing of its edit, so a spaces-only edit counted as real there. --numstat leaves that file out. A line is
+  // "added<TAB>deleted<TAB>path"; --no-renames keeps the path plain.
+  const numstat = (args) => lines([...args, '--ignore-all-space', '--ignore-blank-lines', '--numstat', '--no-renames']).map((l) => l.split('	').slice(2).join('	')).filter(Boolean);
+  const realEdits = new Set([...numstat(['diff']), ...numstat(['diff', '--cached'])]);
   const files = new Set();
   for (const line of status.split('\n')) {
     if (!line.trim()) continue;

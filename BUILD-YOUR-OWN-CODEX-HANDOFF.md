@@ -372,7 +372,7 @@ throwaway home folder and a throwaway git repo. They check:
 
 **Mutation testing.** `mutate.mjs` copies the whole kit to a temporary folder and first checks that the unmutated
 copy passes all three test files; if it does not, it stops, because a "kill" against a copy that already fails
-proves nothing. It then applies 261 mutations (122 for the Where section and its check; 36 for the Tests section and its check; 18 shared guards, four of them for the sign-off mark;
+proves nothing. It then applies 262 mutations (122 for the Where section and its check; 36 for the Tests section and its check; 19 shared guards, four of them for the sign-off mark;
 12 Codex guards; 1 Codex hooks guard; 5 Codex installer guards; 12 Claude installer guards; and the 55 Grok guards
 described in the Grok guide) and reports `KILLED` (a test failed, good; the line names it), `SURVIVED` (no test noticed, bad) or
 `MISSING` (the code it targets has changed; update the mutation). When you add a guard, add a mutation for it.
