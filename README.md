@@ -214,10 +214,13 @@ As of 1 November 2026:
 | OpenAI Codex CLI | 0.166.0 |
 | xAI Grok Build   | 1.0.70  |
 
-Both commands above pass on Windows 11 (Node 24) and Ubuntu 26.04 (Node 22), and in CI on Ubuntu and Windows for
-Node 20, 22 and 24. The Grok Build guide records a live run in two real chats on Windows 11 (2026-10-30); the
-Claude Code and Codex CLI guides do not yet record a dated two-session run. The kit relies only on each tool's
-documented hook events and JSON shapes; if a tool changes those, the tests here are the first thing to run.
+Both commands above run in CI on every pull request: the tests on Ubuntu and Windows for Node 20, 22 and 24, and
+the full mutation run on Ubuntu (Node 22), where 260 of the 262 mutations can be measured. The tests also pass
+on Windows 11 (Node 24). The full mutation run has not been made on Windows for this kit state: section 7 of the
+Claude Code guide, "Testing it properly", says which mutations were run on Windows, and when. The Grok Build
+guide records a live run in two real chats on Windows 11 (2026-10-30); the Claude Code and Codex CLI guides do
+not yet record a dated two-session run. The kit relies only on each tool's documented hook events and JSON
+shapes; if a tool changes those, the tests here are the first thing to run.
 
 ## Files
 
