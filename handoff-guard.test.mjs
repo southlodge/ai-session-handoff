@@ -936,16 +936,16 @@ test('where: the first line says which repo, and a section without the word "rep
   assert.equal(whereCheck(work, whereReply(typed), true), null, 'once only');
 });
 
-test('where: the lines match git: repo, folder, branch, commit, on GitHub and not on GitHub yet', () => {
+test('where: the lines match git: repo, folder, branch, commit, on GitHub and not on a GitHub branch', () => {
   const { work, top } = whereShop();
   assert.deepEqual(whereFlat(work), [`Where: repo shop, folder ${top}`, '  branch main', `  last commit ${short10(gitT(work, 'rev-parse', 'HEAD'))}, on GitHub`]);
   gitT(work, 'checkout', '-q', '-b', 'feat/x');
   const second = whereCommit(work, 'b.txt');
-  assert.deepEqual(whereFlat(work), [`Where: repo shop, folder ${top}`, '  branch feat/x', `  last commit ${short10(second)}, not on GitHub yet`]);
+  assert.deepEqual(whereFlat(work), [`Where: repo shop, folder ${top}`, '  branch feat/x', `  last commit ${short10(second)}, not on a GitHub branch`]);
   gitT(work, 'push', '-q', '-u', 'origin', 'feat/x');
   assert.equal(whereOut(work).at(-1), `  last commit ${short10(second)}, on GitHub`);
   const third = whereCommit(work, 'c.txt');
-  assert.equal(whereOut(work).at(-1), `  last commit ${short10(third)}, not on GitHub yet`, 'the branch is on GitHub, but this commit is not');
+  assert.equal(whereOut(work).at(-1), `  last commit ${short10(third)}, not on a GitHub branch`, 'the branch is on GitHub, but this commit is not');
 });
 
 test('where: a branch made from origin/main is not on GitHub just because it tracks main', () => {
@@ -959,7 +959,7 @@ test('where: a branch made from origin/main is not on GitHub just because it tra
   gitT(peer, 'push', '-q', 'origin', 'main');
   gitT(work, 'fetch', '-q', 'origin');
   assert.equal(gitT(work, 'rev-list', '--left-right', '--count', 'origin/main...HEAD').split(/\s+/).join('/'), '1/1', 'ahead 1, behind 1, as on the day');
-  assert.equal(whereOut(work).at(-1), `  last commit ${short10(mine)}, not on GitHub yet`);
+  assert.equal(whereOut(work).at(-1), `  last commit ${short10(mine)}, not on a GitHub branch`);
 });
 
 test('where: it asks GitHub first, and the end-of-turn check never does', () => {
@@ -967,7 +967,7 @@ test('where: it asks GitHub first, and the end-of-turn check never does', () => 
   gitT(work, 'checkout', '-q', '-b', 'feat/y');
   const sha = whereCommit(work, 'y.txt');
   const before = whereOut(work);
-  assert.equal(before.at(-1), `  last commit ${short10(sha)}, not on GitHub yet`);
+  assert.equal(before.at(-1), `  last commit ${short10(sha)}, not on a GitHub branch`);
   gitT(work, 'push', '-q', 'origin', 'feat/y:refs/heads/parked'); // the commit reaches origin, with no origin/feat/y on this machine
   gitT(bare, 'update-ref', 'refs/heads/feat/y', sha);
   const tracking = () => spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/remotes/origin/feat/y'], { cwd: work, env, encoding: 'utf8' }).status === 0;
@@ -976,7 +976,7 @@ test('where: it asks GitHub first, and the end-of-turn check never does', () => 
   assert.equal(whereOut(work).at(-1), `  last commit ${short10(sha)}, on GitHub`, 'the command fetched first');
   assert.equal(tracking(), true);
   gitT(bare, 'update-ref', '-d', 'refs/heads/feat/y');
-  assert.equal(whereOut(work).at(-1), `  last commit ${short10(sha)}, not on GitHub yet`, 'a branch gone from GitHub no longer reads as on it');
+  assert.equal(whereOut(work).at(-1), `  last commit ${short10(sha)}, not on a GitHub branch`, 'a branch gone from GitHub no longer reads as on it');
   assert.equal(tracking(), false);
 });
 
@@ -1058,7 +1058,7 @@ test('where: detached, no commits yet, no origin', () => {
   gitIdentity(fresh);
   assert.deepEqual(whereFlat(fresh).slice(1), ['  branch main', '  no commits yet']);
   const later = whereCommit(fresh, 'one.txt');
-  assert.equal(whereOut(fresh).at(-1), `  last commit ${short10(later)}, not on GitHub yet`, 'no origin at all');
+  assert.equal(whereOut(fresh).at(-1), `  last commit ${short10(later)}, not on a GitHub branch`, 'no origin at all');
 });
 
 test('where: every line fits Codex width, and a wrapped folder and branch still pass the gate', () => {
@@ -1083,7 +1083,7 @@ test('where gate: the printed lines pass; a typed line that differs blocks once;
   const branchAt = printed.length - 2, commitAt = printed.length - 1;
   assert.equal(whereCheck(work, whereReply(printed)), null, 'the printed lines pass');
   assert.equal(whereCheck(work, whereReply([...printed, 'Files:', '  a.txt'])), null, 'an unindented line ends the entry, so the indented line under Files: is no part of it');
-  const bad = [[branchAt, '  branch feat/typed'], [commitAt, `  last commit ${short10(sha)}, on GitHub`], [commitAt, '  last commit 0123456789, not on GitHub yet']];
+  const bad = [[branchAt, '  branch feat/typed'], [commitAt, `  last commit ${short10(sha)}, on GitHub`], [commitAt, '  last commit 0123456789, not on a GitHub branch']];
   for (const [i, typed] of bad) {
     const lines = [...printed];
     lines[i] = typed;
@@ -1240,7 +1240,7 @@ test("completion gate: a repository's own .git folder is not a checkout to searc
   const sha = whereCommit(work, 'docs/x.md');
   const other = whereShop().work;
   const otherSha = whereCommit(other, 'other.txt'); // a commit in a real named checkout, so the docs check runs and shows what was found
-  const named = [...whereWrap(`Where: repo shop, folder ${top}/.git`), '  branch main', `  last commit ${short10(sha)}, not on GitHub yet`, ...whereOut(other)];
+  const named = [...whereWrap(`Where: repo shop, folder ${top}/.git`), '  branch main', `  last commit ${short10(sha)}, not on a GitHub branch`, ...whereOut(other)];
   assert.match(whereCheck(proj, whereDone(named, [short10(otherSha), short10(sha)]), true)?.reason || '', /git shows no change/, 'the commit is not looked for through the .git folder');
 });
 

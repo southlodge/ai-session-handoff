@@ -655,7 +655,7 @@ function whereWrap(line) {
   return out;
 }
 function whereLines(f, pullRequest = '') {
-  const state = !f.branch ? 'no branch to check on GitHub' : f.onGitHub ? 'on GitHub' : 'not on GitHub yet';
+  const state = !f.branch ? 'no branch to check on GitHub' : f.onGitHub ? 'on GitHub' : 'not on a GitHub branch';
   return [
     ...whereWrap(`Where: repo ${f.repo}, folder ${f.folder}`),
     ...whereWrap(f.branch ? `  branch ${f.branch}` : '  no branch (detached)'),
