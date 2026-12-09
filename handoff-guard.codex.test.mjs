@@ -55,11 +55,11 @@ function sandbox() {
   const install = (...args) => spawnSync(process.execPath, [INSTALLER, ...args], { env, encoding: 'utf8' });
   const store = path.join(home, '.codex', 'handoff');
   const note = (sid, base = store) => JSON.parse(fs.readFileSync(path.join(base, fs.readdirSync(base).find((d) => !d.startsWith('_')), `${sid}.json`), 'utf8'));
-  return { root, home, project, run, json, install, store, note };
+  return { root, home, project, run, json, install, store, note, env, git };
 }
 
 const recap = (steps, title = 'Login rate limit: add a per-IP throttle and tests to the auth endpoint') =>
-  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nFiles:\n  src/auth.ts\n\`\`\``;
+  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nTests: none run in this chat\nFiles:\n  src/auth.ts\n\`\`\``;
 // A Codex rollout line carrying a token_count event. The envelope is an assumption (the script searches for
 // `last_token_usage` at any depth rather than relying on it); the TokenUsage fields are from codex protocol.rs.
 const tokenLine = (total) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { total_tokens: total * 3 }, last_token_usage: { input_tokens: total - 900, cached_input_tokens: 1000, output_tokens: 900, reasoning_output_tokens: 0, total_tokens: total }, model_context_window: 272000 } } });
@@ -254,11 +254,44 @@ test('the AGENTS.snippet.md example parses: wrapped title joined, bar from the s
   const last = lines[lines.length - 2]; // the line before the closing fence
   assert.ok(last.endsWith('  🛡 Southlodge.ai') && [...last].length === 76, 'the sign-off ends in column 76');
   assert.ok(!snippet.includes('\u{FE0F}'), 'the shield has no emoji variation selector');
-  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nFiles:\n/, 'the Where section sits just before Files');
+  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nTests: [^\n]+(?:\n {2,}[^\n]+)*\nFiles:\n/, 'the Where section, then the Tests section, sit just before Files');
+  const typedTests = /\nTests: [^\n]+(?:\n {2,}[^\n]+)*(?=\nFiles:)/.exec(example)[0].trim().split('\n');
+  assert.ok(typedTests.length <= 5 && typedTests.every((l) => [...l].length <= 76), 'the example Tests section is 1 to 5 lines of at most 76 columns');
+  assert.ok(snippet.includes('`node ~/.codex/handoff-guard.mjs test --host codex -- <command>`') && snippet.includes('`node ~/.codex/handoff-guard.mjs tests --host codex`'), 'the snippet names this host\'s test commands, with --host codex');
+  assert.match(snippet, /a chat could still write a receipt by hand/, 'the snippet states the limit');
   assert.equal(stopOut, '', 'the stop mode prints nothing');
   const gateOut = s.run('complete-check', { session_id: 'old-1', cwd: s.project, last_assistant_message: example });
   assert.ok(!gateOut.includes('no Where section'), 'the gate reads the example\'s Where section');
   assert.ok(snippet.includes('`node ~/.codex/handoff-guard.mjs where --dir <folder>`'), 'the snippet names this host\'s where command');
+});
+
+test('Codex tests: a run saves its receipt under ~/.codex, the section and the gate say --host codex, and pasted lines pass', () => {
+  const s = sandbox();
+  fs.writeFileSync(path.join(s.project, 'fake.mjs'), "process.stdout.write('ℹ tests 3\\nℹ suites 0\\nℹ pass 3\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\nℹ duration_ms 1\\n');\n");
+  s.git('add', 'fake.mjs');
+  s.git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'runner');
+  const r = spawnSync(process.execPath, [SCRIPT, 'test', '--host', 'codex', '--session', 'cx-1', '--dir', s.project, '--', 'node', 'fake.mjs'], { env: s.env, encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /receipt saved: 3 of 3 passed/);
+  assert.ok(r.stderr.includes('tests --host codex'), 'the hint names the Codex printing command');
+  const dirs = fs.readdirSync(path.join(s.store, '_tests'));
+  assert.equal(dirs.length, 1, 'one chat folder of receipts under ~/.codex/handoff/_tests');
+  assert.ok(!fs.existsSync(path.join(s.home, '.claude')), 'nothing under ~/.claude');
+  const printed = s.run('tests', undefined, ['--session', 'cx-1']).trimEnd();
+  const lines = printed.split('\n');
+  assert.match(lines[0], /^Tests: 1 run in this chat, built this job: /);
+  assert.equal(lines[1], '  fake.mjs: 3 of 3 passed, on this code');
+  assert.ok(lines.length <= 5 && lines.every((l) => [...l].length <= 76), 'at most 5 lines of 76 columns');
+  const input = (message) => ({ session_id: 'cx-1', cwd: s.project, stop_hook_active: false, last_assistant_message: message });
+  const missing = JSON.parse(s.run('complete-check', input(recap(['✓ a', '→ b']))));
+  assertCodexShape('Stop', missing);
+  assert.match(missing.reason, /^\[handoff-guard tests gate\] The Tests section differs from the test receipts\./);
+  assert.ok(missing.reason.includes('tests --host codex') && missing.reason.includes('test --host codex -- <command>'), missing.reason);
+  const pasted = recap(['✓ a', '→ b']).replace('Tests: none run in this chat', printed);
+  assert.equal(s.run('complete-check', input(pasted)), '', 'the printed lines, pasted unchanged, pass');
+  const note = (() => { s.run('stop', input(pasted)); return s.note('cx-1'); })();
+  assert.deepEqual(note.tests.lines, lines, 'the note keeps the same lines');
+  assert.equal(note.tests.runs[0].counts.passed, 3);
 });
 
 test('codex-hooks.json has the documented Codex shape and only names real modes', () => {

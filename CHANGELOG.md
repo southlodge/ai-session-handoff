@@ -8,6 +8,25 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- The Tests section. Each recap block now says which tests the chat ran, on which code and what they found, in 1
+  to 5 lines of at most 76 columns, between `Where:` and `Files:`. The model never types it: it runs tests with
+  `handoff-guard.mjs test -- <command>` (the command runs unchanged, with no shell, and only common test and
+  check commands are accepted), which saves a receipt, then pastes what `handoff-guard.mjs tests` prints. Counts
+  come only from the runner's own summary, else "count unknown"; failed tests are named; code state is compared by
+  content, so an unchanged tree reads "on this code" whatever the commit id; only this chat's runs count. Receipts
+  are kept under the tool's hand-off folder (`_tests`), at most 50 per chat. Pass `--host codex` or `--host grok`,
+  and `--session <id>` where the tool gives the script no session id. In `node <script> …` every word after the
+  script's path is the script's own (node reads its options only before the path), so `node mutate.mjs --jobs 4`
+  runs as typed; node's own options are checked only in the `--test` and `--check` forms. A test now shows on every
+  system that no shell starts the command: a word starting with `#`, which a POSIX shell reads as a comment,
+  reaches the script as typed.
+- The Tests check. At the end of each turn `complete-check` sends the reply back once when the section is missing
+  although tests ran, missing while `Files:` names code, or different from the receipts. It never runs a test, a
+  low count never blocks, and `Tests: none run in this chat` passes. When the Where or docs check blocks on the
+  same turn, one message carries every reason. The limit: a chat could still write a receipt by hand, so the
+  receipts show what ran, not that it was honest. A checkout that rewrites line endings reads as changed code.
+- Faster start-up: `node:crypto` and `node:string_decoder` are loaded only when a test receipt needs them, not on
+  every hook run.
 - The Where section. Each recap block now says which repo, folder, branch and last commit the chat worked in,
   whether that commit is on GitHub and, when `gh` can tell, its pull request. The model never types these lines:
   it runs `handoff-guard.mjs where --dir <folder>` (one `--dir` per folder, at most 6) and pastes what it prints.
@@ -48,7 +67,14 @@ All notable changes to this project are recorded here. The format follows
   it out of the count, so it is measured by a run on Windows.
 - The tests remove their temporary folders when they finish, and the mutation run gives each copy its own
   temporary folder and removes it with the copy. Before, a long run could fill the disk.
-- 146 tests (was 75) and 225 mutations (was 103).
+- 169 tests (was 75) and 262 mutations (was 103).
+
+### Fixed
+
+- On an older git a spaces-only edit no longer counts as a real edit in the docs check. Git 2.39 lists a file
+  under `--name-only` even when the whitespace options leave nothing of its edit, so the check now reads
+  `--numstat`, which leaves that file out on old and new git alike. Found by running the tests on Debian with
+  git 2.39.5, where the whitespace test failed; one more mutation drops the whitespace options.
 
 ## [0.1.0] - 2026-11-19
 

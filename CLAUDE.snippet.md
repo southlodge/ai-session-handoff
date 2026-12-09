@@ -19,6 +19,17 @@ The block contains, in this order:
   lines it prints unchanged; never type them. A chat that never touched git writes `Where: none`. At the end of
   each turn a hook re-reads git and blocks once if the section is missing, differs from git, or says none beside a
   ticked commit; its message gives the exact command.
+- `Tests:` which tests this chat ran, on which code, and what they found: 1 to 5 lines, each at most 76
+  characters. Never type it. Run your tests as
+  `node ~/.claude/handoff-guard.mjs test -- <command>` (for example `-- npm test`; the command runs unchanged,
+  only common test and check commands are accepted) and a receipt is saved. Then run
+  `node ~/.claude/handoff-guard.mjs tests` and paste its lines unchanged, just after `Where:`. They give counts
+  read from the runner's own summary (or "count unknown"), failed test names, whether the code is still the code
+  that was tested, and how many deliberate breaks the tests caught. `Tests: none run in this chat` is fine when
+  true. At the end of each turn a hook compares the section with the receipts (it never runs a test) and blocks
+  once if it is missing although tests ran or the `Files:` list names code, or if it differs; its message gives
+  the exact command. A low count never blocks. The limit: a chat could still write a receipt by hand, so the
+  receipts show what ran, not that it was honest.
 - `Files:` on its own line, then one touched file per line, indented two spaces.
 
 Keep every line in the block at most 80 characters wide. Continue a long `Progress:` title on the next line,
@@ -49,6 +60,9 @@ Steps:
 Where: repo shop, folder /home/you/shop
   branch feat/login-throttle
   last commit 3f2a91c04e, on GitHub · pull request: #12 open
+Tests: 2 runs in this chat, built this job: +4 tests
+  npm test: 41 of 41 passed, on this code
+  breaks caught: no deliberate breaks yet
 Files:
   src/auth/throttle.ts
   src/auth/login.ts                                              🛡 Southlodge.ai

@@ -52,7 +52,7 @@ function sandbox() {
 }
 
 const recap = (steps, title = 'Login rate limit: add a per-IP throttle and tests to the auth endpoint') =>
-  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nFiles:\n  src/auth.ts\n\`\`\``;
+  `Work done.\n\n\`\`\`text\nHANDOFF\nProgress: 0/0 ░░░░░░░░░░ 0% — ${title}\nETA: ~20 min this task\nSteps:\n${steps.join('\n')}\nWhere: none\nTests: none run in this chat\nFiles:\n  src/auth.ts\n\`\`\``;
 const stopEvent = (s, sid, message, extra = {}) => s.ev('Stop', { sessionId: sid, reason: 'end_turn', stopHookActive: false, lastAssistantMessage: message, backgroundTasks: [], sessionCrons: [], ...extra });
 const toolEvent = (s, sid, toolName = 'read_file', toolInput = { path: 'README.md' }, event = 'PostToolUse') => s.ev(event, { sessionId: sid, toolName, toolInput, toolUseId: 'call-1', toolResult: 'ok' });
 const contextOf = (out) => {
@@ -281,7 +281,11 @@ test('the GROK.snippet.md example parses within 80 columns, and the snippet name
   assert.ok(!snippet.includes('\u{FE0F}'), 'the shield has no emoji variation selector');
   assert.ok(snippet.includes('`node "__HANDOFF_GUARD__" notes --cwd "<the current folder>" --host grok`'));
   assert.match(snippet, /scheduler_delete/);
-  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nFiles:\n/, 'the Where section sits just before Files');
+  assert.match(example, /\nWhere: repo \S+, folder \S+\n {2}branch \S+\n {2}last commit [0-9a-f]{10}, [^\n]+\nTests: [^\n]+(?:\n {2,}[^\n]+)*\nFiles:\n/, 'the Where section, then the Tests section, sit just before Files');
+  const typedTests = /\nTests: [^\n]+(?:\n {2,}[^\n]+)*(?=\nFiles:)/.exec(example)[0].trim().split('\n');
+  assert.ok(typedTests.length <= 5 && typedTests.every((l) => [...l].length <= 76), 'the example Tests section is 1 to 5 lines of at most 76 columns');
+  assert.ok(snippet.includes('`node "__HANDOFF_GUARD__" test --host grok -- <command>`') && snippet.includes('`node "__HANDOFF_GUARD__" tests --host grok`'), 'the snippet names this host\'s test commands, with --host grok');
+  assert.match(snippet, /a chat could still write a receipt by hand/, 'the snippet states the limit');
   assert.equal(stopOut, '', 'the stop mode prints nothing');
   const gateOut = s.run('complete-check', stopEvent(s, 'old-1', example));
   assert.ok(!gateOut.includes('no Where section'), 'the gate reads the example\'s Where section');
@@ -499,6 +503,34 @@ test('where gate (Grok): a recap with no Where section is blocked once and told 
   const typed = pasted.replace(/^( {2}branch )\S+/m, '$1not-this-one');
   assert.notEqual(typed, pasted, 'the where lines name a branch');
   assert.match(JSON.parse(stop('w-4', typed)).reason, /differs from git\.\n {2}typed: {3}branch not-this-one/);
+});
+
+test('Grok tests: a run saves its receipt under ~/.grok, the section and the gate say --host grok, and pasted lines pass', () => {
+  const s = sandbox();
+  fs.writeFileSync(path.join(s.project, 'fake.mjs'), "process.stdout.write('ℹ tests 3\\nℹ suites 0\\nℹ pass 3\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\nℹ duration_ms 1\\n');\n");
+  spawnSync('git', ['add', 'fake.mjs'], { cwd: s.project });
+  spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'runner'], { cwd: s.project });
+  const r = spawnSync(process.execPath, [SCRIPT, 'test', '--host', 'grok', '--session', 'gk-1', '--dir', s.project, '--', 'node', 'fake.mjs'], { env: s.env, encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /receipt saved: 3 of 3 passed/);
+  assert.ok(r.stderr.includes('tests --host grok'), 'the hint names the Grok printing command');
+  assert.equal(fs.readdirSync(path.join(s.store, '_tests')).length, 1, 'one chat folder of receipts under ~/.grok/handoff/_tests');
+  assert.ok(!fs.existsSync(path.join(s.home, '.claude')), 'nothing under ~/.claude');
+  const printed = s.run('tests', undefined, ['--session', 'gk-1']).trimEnd();
+  const lines = printed.split('\n');
+  assert.match(lines[0], /^Tests: 1 run in this chat, built this job: /);
+  assert.equal(lines[1], '  fake.mjs: 3 of 3 passed, on this code');
+  assert.ok(lines.length <= 5 && lines.every((l) => [...l].length <= 76), 'at most 5 lines of 76 columns');
+  const missing = JSON.parse(s.run('complete-check', stopEvent(s, 'gk-1', recap(['✓ a', '→ b']))));
+  assert.deepEqual(Object.keys(missing).sort(), ['decision', 'reason']);
+  assert.match(missing.reason, /^\[handoff-guard tests gate\] The Tests section differs from the test receipts\./);
+  assert.ok(missing.reason.includes('tests --host grok') && missing.reason.includes('test --host grok -- <command>'), missing.reason);
+  const pasted = recap(['✓ a', '→ b']).replace('Tests: none run in this chat', printed);
+  assert.equal(s.run('complete-check', stopEvent(s, 'gk-1', pasted)), '', 'the printed lines, pasted unchanged, pass');
+  s.run('stop', stopEvent(s, 'gk-1', pasted));
+  const note = s.note('gk-1');
+  assert.deepEqual(note.tests.lines, lines, 'the note keeps the same lines');
+  assert.equal(note.tests.runs[0].counts.passed, 3);
 });
 
 // ---- E: hand-back on resume ----------------------------------------------------------------------------------

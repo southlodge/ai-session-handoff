@@ -4,7 +4,8 @@
 // Modes. Hook modes read the hook's JSON on stdin; every mode exits 0 and never throws.
 //   stop            Stop hook (async)      save this chat's last recap as its note
 //   complete-check  Stop hook (sync)       block a "100%" recap that skipped its docs / memory steps, and (once)
-//                                          a recap whose Where section is missing or differs from git
+//                                          a recap whose Where section is missing or differs from git, and (once) a recap
+//                                          whose Tests section is missing or differs from this chat's test receipts
 //   session-start   SessionStart hook      show recent notes to a new chat; after compaction, re-attach its own
 //   prompt          UserPromptSubmit hook  handed-off chat: tell the model to stop; big chat: nudge
 //   pretool         PreToolUse hook        handed-off chat: refuse tools
@@ -15,6 +16,8 @@
 //   resume-here <session-id> [--cwd <dir>]                           run by the model, on request
 //   notes [--cwd <dir>]                                              run by the model: other chats' notes
 //   where [--dir <folder>]...                                        run by the model: the recap's Where lines
+//   test [--session <id>] [--dir <folder>] -- <command>              run by the model: run tests, save a receipt
+//   tests [--session <id>]                                           run by the model: the recap's Tests lines
 //   list [--cwd <dir>]                                               run by you: this folder's notes
 //
 // Host. `--host codex` or `--host grok` (anywhere on the command line, or HANDOFF_GUARD_HOST) keeps everything
@@ -25,11 +28,13 @@
 //        <home>/handoff/<project-slug>/takeover/<session_id>.json "this chat was handed off"
 //        <home>/handoff/<project-slug>/_pending/<session_id>.json Grok: text owed to the chat's next tool call
 //        <home>/handoff/_ctx/<session_id>.json                    Grok: context size, as the status line saw it
+//        <home>/handoff/_tests/<session>/<time>-<id>.json         one receipt per `test` run (newest 50 kept)
 //        <home>/handoff/_trace.log                                one line per hook run
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 if (process.env.HANDOFF_GUARD_DISABLE) process.exit(0);
@@ -336,6 +341,7 @@ function stop(input) {
     context_tokens: contextOf(data) ?? own.context_tokens ?? 0,
     summary: recapOf(text).slice(-SUMMARY_MAX_CHARS),
     progress,
+    tests: testsForNote(data.session_id), // the same lines the recap carries, and the runs behind them (null: none run)
   };
   writeJson(notePath(cwd, data.session_id), note);
   if (CODEX) touchStart(cwd, data.session_id); // the start snapshot lives as long as its chat keeps talking
@@ -388,10 +394,11 @@ function changedFiles(cwd, shas, ignore = new Set()) {
   const status = git(cwd, ['status', '--porcelain', '--untracked-files=all']);
   if (status === null) return null;
   const lines = (args) => (git(cwd, args) || '').split('\n').map((f) => f.trim()).filter(Boolean);
-  const realEdits = new Set([
-    ...lines(['diff', '--ignore-all-space', '--ignore-blank-lines', '--name-only']),
-    ...lines(['diff', '--cached', '--ignore-all-space', '--ignore-blank-lines', '--name-only']),
-  ]);
+  // --numstat, not --name-only: an older git (2.39 for one) lists a file under --name-only even when the whitespace options
+  // leave nothing of its edit, so a spaces-only edit counted as real there. --numstat leaves that file out. A line is
+  // "added<TAB>deleted<TAB>path"; --no-renames keeps the path plain.
+  const numstat = (args) => lines([...args, '--ignore-all-space', '--ignore-blank-lines', '--numstat', '--no-renames']).map((l) => l.split('	').slice(2).join('	')).filter(Boolean);
+  const realEdits = new Set([...numstat(['diff']), ...numstat(['diff', '--cached'])]);
   const files = new Set();
   for (const line of status.split('\n')) {
     if (!line.trim()) continue;
@@ -416,12 +423,16 @@ function completeCheck(input) {
   // The Where check reads every reply with a HANDOFF block, at any percentage, and blocks once (never on the re-issue).
   // It lives in this mode, not in `stop`, because every host waits for this one (Claude Code runs `stop` in the
   // background). Its reason rides along with any other block this turn, and blocks alone when nothing else does.
-  const whereIssue = data.stop_hook_active || !hasHandoff(recap) ? null : whereIssueOf(recap, p || {});
-  const whereText = whereIssue ? whereReason(whereIssue) : '';
+  // The Tests check is the same shape: it compares the typed section with this chat's test receipts (it never runs a test),
+  // reads every reply with a HANDOFF block, and blocks once.
+  const checked = !data.stop_hook_active && hasHandoff(recap);
+  const whereIssue = checked ? whereIssueOf(recap, p || {}) : null;
+  const testsIssue = checked ? testsIssueOf(recap, data.session_id) : null;
+  const whereText = [whereIssue ? whereReason(whereIssue) : '', testsIssue ? testsReason(testsIssue) : ''].filter(Boolean).join('\n\n');
   const block = (reason) => out({ decision: 'block', reason: whereText ? `${reason}\n\n${whereText}` : reason });
   const whereOnly = () => {
-    if (!whereIssue) return;
-    trace(`complete-check WHERE ${whereIssue.kind} sid=${String(data.session_id).slice(0, 8)}`);
+    if (!whereText) return;
+    trace(`complete-check EXTRAS where=${whereIssue?.kind || '-'} tests=${testsIssue?.kind || '-'} sid=${String(data.session_id).slice(0, 8)}`);
     out({ decision: 'block', reason: whereText });
   };
   whereHung.clear(); // a folder that missed the Where check's short limit is still asked about a ticked commit, on its own longer limit
@@ -475,6 +486,21 @@ function handoffBlockLines(recap) {
   for (let i = start + 1; i < lines.length; i++) { if (/^[ \t]*```/.test(lines[i])) break; out.push(lines[i].replace(/\r$/, '')); }
   return out;
 }
+// The block's lines with the HANDOFF line's own indent removed and line ends trimmed: a block indented in a list keeps its shape.
+function handoffBodyLines(recap) {
+  const block = handoffBlockLines(recap);
+  if (!block) return null;
+  const indent = String(recap).split('\n').filter((l) => /^[ \t]*HANDOFF[ \t]*\r?$/.test(l)).pop().match(/^[ \t]*/)[0];
+  return block.map((raw) => (raw.startsWith(indent) ? raw.slice(indent.length) : raw).trimEnd());
+}
+// The files the recap's `Files:` line names (a header with indented one-per-line files, or one comma line).
+function filesFromRecap(text) {
+  const line = /files?(?: touched)?:[ \t]*([^\n]*)((?:\n[ \t]+[^\n]{1,300}){0,12})/i.exec(String(text || ''));
+  if (!line) return [];
+  return `${line[1]} ${line[2] || ''}`.split(/[,;·]|\s+and\s+|\s+/).map((s) => s.trim().replace(/^[`'"(]+|[`'".,)]+$/g, '')).filter((s) => /[\\/.]/.test(s) && s.length > 3).slice(0, 10);
+}
+const foldCase = (s) => (process.platform === 'win32' ? s.toLowerCase() : s); // Windows folder names ignore case
+const samePath = (a, b) => foldCase(path.resolve(a)) === foldCase(path.resolve(b));
 function resolveExeOnPath(name) {
   const exts = process.platform === 'win32' ? ['.exe', '.com'] : ['']; // real executables only, never a shell shim
   for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
@@ -576,14 +602,14 @@ const whereHopMemo = new Map();
 // do not). A bare repository's settings are read as soon as git finds it, so that discovery is off too. Long paths stay on
 // because without them a long folder with a long branch name makes git answer "no such ref", which would print as "no branch"
 // (tested on git 2.52.0.windows.1, folders of 208 and 230 characters, a 60-character branch).
-function whereGit(folder, args, timeout = whereLocalMs) {
+function whereGit(folder, args, timeout = whereLocalMs, raw = false) { // raw: the output untrimmed, for a -z list whose names may end in spaces
   if (whereHung.has(folder)) return { ok: false, status: null, out: '', timedOut: true };
   if (!whereHopMemo.has(folder)) whereHopMemo.set(folder, whereHopsAllowed(folder));
   if (!whereHopMemo.get(folder)) return { ok: false, status: null, out: '', timedOut: false };
-  const r = spawnSync('git', ['-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false', '-c', 'safe.bareRepository=explicit', '-C', folder, ...args], { encoding: 'utf8', timeout, windowsHide: true, env: whereGitEnv() });
+  const r = spawnSync('git', ['-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false', '-c', 'safe.bareRepository=explicit', '-C', folder, ...args], { encoding: 'utf8', timeout, windowsHide: true, env: whereGitEnv(), maxBuffer: 64 * 1024 * 1024 });
   const timedOut = r.error?.code === 'ETIMEDOUT';
   if (timedOut) whereHung.add(folder);
-  return { ok: r.status === 0, status: r.status, out: String(r.stdout || '').trim(), timedOut };
+  return { ok: r.status === 0, status: r.status, out: raw ? String(r.stdout || '') : String(r.stdout || '').trim(), timedOut };
 }
 // A plain local absolute path only. A UNC or device path would send this machine's credentials to whatever host it names.
 function whereFolderAllowed(folder) {
@@ -639,13 +665,11 @@ function whereLines(f, pullRequest = '') {
 // Read from the HANDOFF block only, and not by position (where the section sits is up to the rule file). undefined =
 // no HANDOFF block, so there is nothing to read.
 function whereSectionOf(recap) {
-  const block = handoffBlockLines(recap);
+  const block = handoffBodyLines(recap);
   if (!block) return undefined;
-  const indent = String(recap).split('\n').filter((l) => /^[ \t]*HANDOFF[ \t]*\r?$/.test(l)).pop().match(/^[ \t]*/)[0]; // a block indented in a list keeps its lines' own shape
   const section = { none: false, entries: [] };
   let cur = null;
-  for (const raw of block) {
-    const line = (raw.startsWith(indent) ? raw.slice(indent.length) : raw).trimEnd();
+  for (const line of block) {
     if (/^Where:/.test(line)) {
       cur = null;
       if (/^Where:[ \t]*none$/i.test(line)) section.none = true;
@@ -702,11 +726,14 @@ function whereCheckouts(recap) {
 // these off without breaking the user's own, so the folder's own settings files (scopes local and worktree) must set none of
 // them. The user's own settings (global, system) are theirs to trust. An address written helper::rest also names a remote helper.
 const WHERE_NET_PROGRAMS = '^(core\\.(sshcommand|gitproxy|askpass)|credential\\..*helper|remote\\..*\\.(uploadpack|vcs))$';
-function whereNetProgramsSet(folder, urls) {
-  if (urls.some((url) => /^[A-Za-z0-9+.-]+::/.test(url))) return true;
-  const r = whereGit(folder, ['config', '--show-scope', '--name-only', '--get-regexp', WHERE_NET_PROGRAMS]);
+function folderSettingsSet(folder, keys) { // true when the folder's OWN settings (local or worktree scope) set a key matching the pattern
+  const r = whereGit(folder, ['config', '--show-scope', '--name-only', '--get-regexp', keys]);
   if (r.status === 1) return false; // none set anywhere
   return !r.ok || r.out.split(/\r?\n/).some((line) => /^(local|worktree)\t/.test(line)); // a failed read counts as set
+}
+function whereNetProgramsSet(folder, urls) {
+  if (urls.some((url) => /^[A-Za-z0-9+.-]+::/.test(url))) return true;
+  return folderSettingsSet(folder, WHERE_NET_PROGRAMS);
 }
 // '' when the copy of the branch is fresh, otherwise what to say about it.
 function whereRefresh(folder, branch) {
@@ -1035,14 +1062,847 @@ function list(args) {
   }).join('\n')}\n`);
 }
 
+// ---- tests: which tests this chat ran, on which code, and what they found ---------------------------------------
+// `test -- <command>` runs an allowed command (no shell) and saves a receipt: the command, the runner's own counts, up to 5
+// failed names, a content fingerprint of the code, and how it ended. `tests` prints the section from this chat's receipts.
+// complete-check only compares what the reply typed with those receipts, once. It never runs a test. A low count never
+// blocks. The limit: a chat could still write a receipt file by hand; the guard cannot tell. It makes a false section take
+// effort and leave a trail, it does not make one impossible.
+const TESTS_ROOT = path.join(ROOT, '_tests');
+const TESTS_MAX_COLS = 76, TESTS_MAX_LINES = 5, TESTS_KEEP = 50, TESTS_MAX_SESSIONS = 200, TESTS_OLD_MS = 30 * 24 * 3600 * 1000;
+const TESTS_MAX_PATHS = 3000, TESTS_MAX_BYTES = 256 * 1024 * 1024, TESTS_BIG_FILE = 20 * 1024 * 1024, TESTS_OUT_CAP = 50_000;
+const TESTS_RECEIPT_MAX = 2 * 1024 * 1024, TESTS_REPORT_MAX = 4 * 1024 * 1024, TESTS_NAME_MAX = 120;
+const TESTS_TIMEOUT_MS = (() => { const v = Number(process.env.HANDOFF_GUARD_TEST_TIMEOUT_MS); return Number.isFinite(v) && v > 0 ? v : 2 * 3600 * 1000; })(); // a test seam, like WHERE_GATE_MS
+const TESTS_CODE_RE = /\.(c|cc|cpp|cs|cjs|mjs|js|jsx|ts|tsx|mts|cts|py|go|rs|java|kt|rb|php|swift|sh|ps1|psm1|sql|vue|svelte|h|hpp)$/i;
+const TESTS_ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const TESTS_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const TESTS_FILTERS = '^filter\\..*\\.(clean|process|smudge)$'; // a repo's own filter is a program git would run while diffing
+const TESTS_HEAD_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})?$/; // '' = a repo with no commit yet
+const TESTS_FILE_RE = /^\d{13}-[0-9a-f]{8}\.json$/;
+const TESTS_FILE_NAME_RE = /^[\w./\\:@+-]+\.[cm]?[jt]sx?$/; // a "test" node or vitest names after a file = that file did not load
+const TESTS_STATE_TEXT = { same: 'on this code', uncommitted: 'on uncommitted work', changed: 'code changed since', unknown: 'code not checked' };
+const TESTS_STATE_ROOM = Math.max(...Object.values(TESTS_STATE_TEXT).map((s) => s.length)); // a label is cut the same way whatever the state
+const TESTS_STATE_RE = /, (on this code|on uncommitted work|code changed since|code not checked)$/;
+// node:crypto and node:string_decoder load only when the Tests code needs them. Imported at the top they cost every
+// hook run about 3 ms of start-up. process.getBuiltinModule loads synchronously from Node 20.16 and 22.3; older Node
+// falls back to createRequire.
+const testsBuiltin = (name) => process.getBuiltinModule?.(name) ?? createRequire(import.meta.url)(name);
+const testsSha = (data) => testsBuiltin('node:crypto').createHash('sha256').update(data).digest('hex');
+const testsCps = (s) => [...String(s)].length;
+const testsName = (s) => scrub(String(s ?? '').replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')).trim().slice(0, TESTS_NAME_MAX);
+const testsCut = (line) => { const cps = [...String(line)]; return (cps.length > TESTS_MAX_COLS ? `${cps.slice(0, TESTS_MAX_COLS - 1).join('')}…` : String(line)).trimEnd(); };
+const testsPathOk = (n) => typeof n === 'string' && n.length >= 1 && n.length <= 400 && !/[\x00-\x1f\x7f]/.test(n) && !path.isAbsolute(n)
+  && !/^[A-Za-z]:/.test(n) && !/^[\\/]/.test(n) && !n.split(/[\\/]/).includes('..') && TESTS_CODE_RE.test(n);
+const testsCountsOk = (c) => Boolean(c) && typeof c === 'object' && ['tests', 'passed', 'failed', 'skipped'].every((k) => Number.isInteger(c[k]) && c[k] >= 0 && c[k] <= 1e7)
+  && c.tests > 0 && c.passed + c.failed + c.skipped === c.tests; // never "0 of 0 passed"
+// One file's fingerprint: its sha256, or what stands in for it. null = not there.
+function testsHashPath(file) {
+  let st;
+  try { st = fs.lstatSync(file); } catch (err) { return { hash: err?.code === 'ENOENT' || err?.code === 'ENOTDIR' ? null : `err:${err?.code || 'unknown'}`, bytes: 0 }; }
+  try {
+    if (st.isSymbolicLink()) return { hash: `link:${testsSha(fs.readlinkSync(file))}`, bytes: 0 }; // a link (or junction) is never followed
+    if (st.isDirectory()) return { hash: 'dir', bytes: 0 };
+    if (!st.isFile()) return { hash: 'other', bytes: 0 };
+    if (st.size > TESTS_BIG_FILE) return { hash: `size:${st.size}:${Math.round(st.mtimeMs)}`, bytes: 0 };
+    return { hash: testsSha(fs.readFileSync(file)), bytes: st.size };
+  } catch (err) { return { hash: `err:${err?.code || 'unknown'}`, bytes: 0 }; }
+}
+// The code a run saw: HEAD, plus every code file that differs from it (changed, new or gone), with its hash.
+// overlay null = could not tell (the receipt then says "code not checked").
+function testsFingerprintNow(top) {
+  const h = whereGit(top, ['rev-parse', '-q', '--verify', 'HEAD']);
+  if (!h.ok && h.status !== 1) return { head: null, overlay: null };
+  const head = h.ok ? h.out : '';
+  if (!TESTS_HEAD_RE.test(head)) return { head: null, overlay: null };
+  if (folderSettingsSet(top, TESTS_FILTERS)) return { head, overlay: null };
+  const lists = head
+    ? [['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD', '--'], ['ls-files', '--others', '--exclude-standard', '-z']]
+    : [['ls-files', '-c', '-o', '--exclude-standard', '-z']];
+  const names = new Set();
+  for (const args of lists) {
+    const r = whereGit(top, args, whereLocalMs, true);
+    if (!r.ok) return { head, overlay: null };
+    for (const n of r.out.split('\0')) {
+      if (!n || !TESTS_CODE_RE.test(n)) continue;
+      if (!testsPathOk(n)) return { head, overlay: null };
+      names.add(n);
+    }
+    if (names.size > TESTS_MAX_PATHS) return { head, overlay: null };
+  }
+  const overlay = {};
+  let bytes = 0;
+  for (const n of [...names].sort()) {
+    const one = testsHashPath(path.join(top, n));
+    bytes += one.bytes;
+    if (bytes > TESTS_MAX_BYTES) return { head, overlay: null };
+    overlay[n] = one.hash;
+  }
+  return { head, overlay };
+}
+const testsPrints = new Map();
+function testsFingerprint(top, fresh = false) {
+  const key = foldCase(path.resolve(top));
+  if (!fresh && testsPrints.has(key)) return testsPrints.get(key);
+  const print = testsFingerprintNow(top);
+  testsPrints.set(key, print);
+  return print;
+}
+function testsValidCode(code) {
+  if (!code || typeof code !== 'object' || Array.isArray(code)) return false;
+  if (typeof code.head !== 'string' || !TESTS_HEAD_RE.test(code.head)) return false;
+  const o = code.overlay;
+  if (!o || typeof o !== 'object' || Array.isArray(o) || Object.getPrototypeOf(o) !== Object.prototype) return false;
+  const keys = Object.keys(o);
+  return keys.length <= TESTS_MAX_PATHS && keys.every((k) => testsPathOk(k) && (o[k] === null || (typeof o[k] === 'string' && o[k].length <= 200)));
+}
+// The code a run saw. A run that changed a code file it started with saw the start; files it only added (or none) leave the
+// end as the truer picture, so the files a test run writes never read as "changed since".
+function testsChosenPrint(start, end) {
+  const ok = (p) => p && p.head !== null && testsValidCode(p);
+  if (!ok(start)) return null;
+  if (!ok(end) || end.head !== start.head) return start;
+  if (Object.entries(start.overlay).some(([n, h]) => !Object.hasOwn(end.overlay, n) || end.overlay[n] !== h)) return start;
+  return end;
+}
+// same | uncommitted | changed | unknown, compared by content, so committing exactly the tested work stays "same".
+function testsCodeState(r) {
+  const code = r?.code;
+  if (!testsValidCode(code) || !whereFolderAllowed(r.folder)) return 'unknown';
+  const now = testsFingerprint(r.folder);
+  if (now.head === null || !now.overlay) return 'unknown';
+  for (const [n, h] of Object.entries(code.overlay)) {
+    const cur = Object.hasOwn(now.overlay, n) ? now.overlay[n] : testsHashPath(path.join(r.folder, n)).hash;
+    if (cur !== h) return 'changed';
+  }
+  if (Object.keys(now.overlay).some((n) => !Object.hasOwn(code.overlay, n))) return 'changed';
+  if (now.head !== code.head) {
+    if (now.head === '') return 'changed';
+    const moved = code.head
+      ? whereGit(r.folder, ['diff-tree', '-r', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', code.head, now.head], whereLocalMs, true)
+      : whereGit(r.folder, ['ls-tree', '-r', '--name-only', '-z', now.head], whereLocalMs, true);
+    if (!moved.ok) return 'unknown';
+    if (moved.out.split('\0').some((n) => n && TESTS_CODE_RE.test(n) && !Object.hasOwn(code.overlay, n))) return 'changed';
+  }
+  return Object.keys(now.overlay).length ? 'uncommitted' : 'same';
+}
+// A runner's output as a person reads it: no colour codes, and a line redrawn in place (\r) is its last drawing.
+const testsCleanLine = (line) => {
+  const parts = String(line).replace(TESTS_OSC_RE, '').replace(TESTS_ANSI_RE, '').split('\r');
+  for (let i = parts.length - 1; i >= 0; i--) if (parts[i].trim()) return parts[i];
+  return '';
+};
+// Counts come only from a runner's own summary line. Several runners with a summary, a total that does not add up, or a
+// file that did not load = counts null ("count unknown").
+function testCounts(raw) {
+  const lines = String(raw || '').split('\n').map(testsCleanLine);
+  const int = (s) => Number.parseInt(s, 10);
+  const runners = [];
+  const names = (list) => [...new Set(list.map(testsName).filter(Boolean))];
+  { // node --test: the spec (ℹ) or TAP (#) summary
+    const sum = {}; let seen = false; const failed = [];
+    for (const l of lines) {
+      let m = /^(?:ℹ|#) (tests|pass|fail|cancelled|skipped|todo) (\d+)\s*$/.exec(l);
+      if (m) { seen = true; sum[m[1]] = (sum[m[1]] || 0) + int(m[2]); continue; }
+      m = /^\s*✖ (.+?) \([\d.]+m?s\)(?: # (\S+).*)?\s*$/.exec(l);
+      if (m) { if (!/^(SKIP|TODO)$/i.test(m[2] || '')) failed.push(m[1]); continue; }
+      m = /^\s*not ok \d+ - (.*?)(?:\s+#\s*(SKIP|TODO)\b.*)?\s*$/i.exec(l);
+      if (m && !m[2]) failed.push(m[1]);
+    }
+    const loadName = failed.find((n) => TESTS_FILE_NAME_RE.test(n.trim())) || '';
+    runners.push({ runner: 'node', summary: seen, failed, loadFailed: Boolean(loadName), loadName,
+      counts: seen ? { tests: sum.tests ?? -1, passed: sum.pass ?? 0, failed: (sum.fail ?? 0) + (sum.cancelled ?? 0), skipped: (sum.skipped ?? 0) + (sum.todo ?? 0) } : null });
+  }
+  { // vitest: "Tests  1 failed | 2 passed (3)"
+    let counts = null, seen = false, failedFiles = false; const failed = []; let loadName = '', suites = false;
+    for (const l of lines) {
+      let m = /^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$/.exec(l);
+      if (m) {
+        seen = true;
+        const c = counts || { tests: 0, passed: 0, failed: 0, skipped: 0 };
+        c.tests += int(m[2]);
+        for (const part of m[1].split('|')) {
+          const p = /^\s*(\d+) (passed|failed|skipped|todo)\s*$/.exec(part);
+          if (!p) { c.tests = -1; break; }
+          c[p[2] === 'todo' ? 'skipped' : p[2]] += int(p[1]);
+        }
+        counts = c; continue;
+      }
+      m = /^\s*Test Files\s+.*\b\d+ failed\b/.exec(l);
+      if (m) { failedFiles = true; continue; }
+      if (/Failed Suites \d+/.test(l)) { suites = true; continue; }
+      m = /^\s*FAIL\s+(\S+) \[ (\S+) \]\s*$/.exec(l);
+      if (m) { suites = true; loadName ||= m[1]; continue; }
+      m = /^\s*FAIL\s+(\S+) > (.+?)\s*$/.exec(l);
+      if (m) failed.push(m[2]);
+    }
+    const loadFailed = seen && (suites || (failedFiles && counts && counts.failed === 0));
+    runners.push({ runner: 'vitest', summary: seen, failed, loadFailed, loadName, counts });
+  }
+  { // jest (on stderr): "Tests:       1 failed, 2 skipped, 52 passed, 55 total"
+    let counts = null, seen = false, lastFile = '', loadName = '', loadFailed = false; const failed = [];
+    for (const l of lines) {
+      let m = /^\s*Tests:\s+(.+?),?\s*(\d+) total\s*$/.exec(l);
+      if (m) {
+        seen = true;
+        const c = counts || { tests: 0, passed: 0, failed: 0, skipped: 0 };
+        c.tests += int(m[2]);
+        for (const part of m[1].split(',').filter((s) => s.trim())) {
+          const p = /^\s*(\d+) (passed|failed|skipped|todo|pending)\s*$/.exec(part);
+          if (!p) { c.tests = -1; break; }
+          c[p[2] === 'passed' || p[2] === 'failed' ? p[2] : 'skipped'] += int(p[1]);
+        }
+        counts = c; continue;
+      }
+      m = /^\s*FAIL\s+(\S+)/.exec(l);
+      if (m) { lastFile = m[1]; continue; }
+      m = /^\s*● (.+?)\s*$/.exec(l);
+      if (!m) continue;
+      if (/^Test suite failed to run$/.test(m[1])) { loadFailed = true; loadName ||= lastFile; } else if (!/^Console$/.test(m[1])) failed.push(m[1]);
+    }
+    runners.push({ runner: 'jest', summary: seen, failed, loadFailed: seen && loadFailed, loadName, counts });
+  }
+  { // pytest: "=== 1 failed, 2 passed in 0.21s ===" (or the -q line without the bars)
+    let counts = null, seen = false, loadFailed = false, loadName = ''; const failed = [];
+    for (const l of lines) {
+      let m = /^=*\s*((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s(?: \([^)]*\))?\s*=*\s*$/.exec(l);
+      if (m) {
+        seen = true;
+        const c = counts || { tests: 0, passed: 0, failed: 0, skipped: 0 };
+        for (const part of m[1].split(',')) {
+          const p = /^\s*(\d+) ([a-z]+)\s*$/.exec(part);
+          if (!p) continue;
+          const n = int(p[2] === 'warning' || p[2] === 'warnings' || p[2] === 'deselected' || p[2] === 'rerun' ? '0' : p[1]);
+          const key = { failed: 'failed', error: 'failed', errors: 'failed', passed: 'passed', xpassed: 'passed', skipped: 'skipped', xfailed: 'skipped' }[p[2]];
+          if (key) { c[key] += n; c.tests += n; } else if (n) c.tests = -1; // a word not known here: do not guess
+        }
+        counts = c; continue;
+      }
+      if (/Interrupted: \d+ errors? during collection/.test(l)) { loadFailed = true; continue; }
+      m = /^FAILED (\S+?)(?: - .*)?\s*$/.exec(l);
+      if (m) { failed.push(m[1]); continue; }
+      m = /^ERROR (\S+?)(?: - .*)?\s*$/.exec(l);
+      if (m) { if (m[1].includes('::')) failed.push(m[1]); else loadName ||= m[1]; }
+    }
+    runners.push({ runner: 'pytest', summary: seen, failed, loadFailed: seen && loadFailed, loadName: loadFailed ? loadName : '', counts });
+  }
+  { // cargo: one "test result:" line per test binary
+    let counts = null, seen = false; const failed = [];
+    for (const l of lines) {
+      let m = /^\s*test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured/.exec(l);
+      if (m) {
+        seen = true;
+        const c = counts || { tests: 0, passed: 0, failed: 0, skipped: 0 };
+        c.passed += int(m[1]) + int(m[4]); c.failed += int(m[2]); c.skipped += int(m[3]);
+        c.tests += int(m[1]) + int(m[2]) + int(m[3]) + int(m[4]);
+        counts = c; continue;
+      }
+      m = /^---- (.+) stdout ----\s*$/.exec(l);
+      if (m) failed.push(m[1]);
+    }
+    runners.push({ runner: 'cargo', summary: seen, failed, loadFailed: false, loadName: '', counts });
+  }
+  const withSummary = runners.filter((r) => r.summary);
+  const from = withSummary.length ? withSummary : runners;
+  const failedNames = names(from.flatMap((r) => r.failed)).slice(0, 5);
+  const loadRunner = from.find((r) => r.loadFailed);
+  const one = withSummary.length === 1 ? withSummary[0] : null;
+  let counts = one && testsCountsOk(one.counts) ? { tests: one.counts.tests, passed: one.counts.passed, failed: one.counts.failed, skipped: one.counts.skipped } : null;
+  if (loadRunner) counts = null;
+  return {
+    runner: withSummary.length > 1 ? 'mixed' : one ? one.runner : '',
+    counts,
+    failedNames,
+    loadFailed: Boolean(loadRunner),
+    loadFailedName: loadRunner ? testsName(loadRunner.loadName) : '',
+  };
+}
+// Keeps only the lines testCounts reads (and a bounded number of them), so a run that prints gigabytes costs little.
+const TESTS_KEEP_RE = /^(?:ℹ|#) (?:tests|pass|fail|cancelled|skipped|todo) \d|✖|not ok \d|\bTests?\b|Test Files|\bFAIL\b|Failed (?:Suites|Tests)|●|^FAILED |^ERROR |Interrupted: |\bin \d+(?:\.\d+)?s\b|^\s*test result:|^---- .+ stdout ----/;
+function testsKeeper() {
+  const decoder = new (testsBuiltin('node:string_decoder').StringDecoder)('utf8');
+  let partial = '', size = 0;
+  const kept = [];
+  const take = (line) => {
+    const clean = testsCleanLine(line);
+    if (!TESTS_KEEP_RE.test(clean)) return;
+    const cut = clean.slice(0, 2000);
+    kept.push(cut); size += cut.length + 1;
+    while (size > TESTS_OUT_CAP && kept.length) size -= kept.shift().length + 1;
+  };
+  const feed = (text) => {
+    const parts = (partial + text).split('\n');
+    partial = parts.pop();
+    for (const p of parts) take(p);
+    if (partial.length > 64 * 1024) { take(partial); partial = ''; }
+  };
+  return {
+    write: (buf) => feed(decoder.write(buf)),
+    end: () => { feed(decoder.end()); if (partial) take(partial); partial = ''; return kept.join('\n'); },
+  };
+}
+// The name a run goes by on its line: the files it names (by base name), else the command itself.
+function testsLabel(command) {
+  const words = String(command || '').split(/\s+/).filter(Boolean);
+  const files = words.slice(1).filter((w) => !w.startsWith('-') && /\.[A-Za-z0-9]{1,8}$/.test(w)).map((w) => path.posix.basename(w.replace(/\\/g, '/')));
+  const text = files.length > 2 ? `${files[0]} +${files.length - 1} more` : files.length ? files.join(', ') : words.join(' ');
+  return testsName(text);
+}
+function testsKill(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 15000, stdio: 'ignore' });
+    try { child.kill(); } catch { /* already gone */ }
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+  }
+}
+function testsPrune(dir) {
+  try {
+    const files = fs.readdirSync(dir).filter((n) => TESTS_FILE_RE.test(n)).sort();
+    for (const n of files.slice(0, Math.max(0, files.length - TESTS_KEEP))) fs.rmSync(path.join(dir, n), { force: true });
+    const sessions = fs.readdirSync(TESTS_ROOT);
+    if (sessions.length <= TESTS_MAX_SESSIONS) return;
+    const now = Date.now();
+    for (const s of sessions) {
+      const folder = path.join(TESTS_ROOT, s);
+      if (samePath(folder, dir)) continue;
+      const st = fs.lstatSync(folder, { throwIfNoEntry: false });
+      if (!st || !st.isDirectory() || st.isSymbolicLink() || now - st.mtimeMs <= TESTS_OLD_MS) continue;
+      for (const n of fs.readdirSync(folder)) { // file by file, never a recursive delete: a link planted inside is removed as a link, never followed
+        const f = path.join(folder, n);
+        const fst = fs.lstatSync(f, { throwIfNoEntry: false });
+        if (fst && (fst.isFile() || fst.isSymbolicLink())) fs.rmSync(f, { force: true });
+      }
+      try { fs.rmdirSync(folder); } catch { /* not empty: left */ }
+    }
+  } catch { /* housekeeping only: never fails a run */ }
+}
+function testsWriteReceipt(sid, startedMs, receipt) {
+  const dir = path.join(TESTS_ROOT, slug(sid));
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) throw new Error(`${dir} is not a plain folder; no receipt saved`); // lstat: a link or junction is never a directory
+  const file = path.join(dir, `${String(startedMs).padStart(13, '0')}-${testsBuiltin('node:crypto').randomBytes(4).toString('hex')}.json`);
+  if (JSON.stringify(receipt, null, 2).length > TESTS_RECEIPT_MAX) receipt = { ...receipt, code: null }; // the reader would refuse it whole
+  writeJson(file, receipt);
+  testsPrune(dir);
+  return file;
+}
+function testsReceiptOk(r, sid) {
+  if (!r || typeof r !== 'object' || Array.isArray(r) || r.v !== 1 || r.session_id !== String(sid)) return null;
+  if (typeof r.command !== 'string' || !r.command || r.command.length > 2000) return null;
+  if (typeof r.cwd !== 'string' || !path.isAbsolute(r.cwd) || typeof r.folder !== 'string') return null;
+  if (typeof r.started !== 'string' || Number.isNaN(Date.parse(r.started))) return null;
+  if (!Array.isArray(r.failed_names) || r.failed_names.length > 5 || !r.failed_names.every((n) => typeof n === 'string')) return null;
+  if (!(r.exit === null || Number.isInteger(r.exit)) || typeof r.timed_out !== 'boolean' || typeof r.load_failed !== 'boolean') return null;
+  if (!(r.signal === null || r.signal === undefined || (typeof r.signal === 'string' && /^SIG[A-Z0-9]{1,12}$/.test(r.signal)))) return null;
+  return {
+    command: r.command, cwd: r.cwd, folder: r.folder, started: r.started, finished: typeof r.finished === 'string' ? r.finished : '',
+    counts: testsCountsOk(r.counts) ? { tests: r.counts.tests, passed: r.counts.passed, failed: r.counts.failed, skipped: r.counts.skipped } : null,
+    failed_names: r.failed_names.map(testsName).filter(Boolean), load_failed: r.load_failed,
+    load_failed_name: typeof r.load_failed_name === 'string' ? testsName(r.load_failed_name) : '',
+    exit: r.exit, signal: r.signal || null, timed_out: r.timed_out,
+    code: testsValidCode(r.code) ? r.code : null,
+    label: testsLabel(r.command),
+  };
+}
+// This chat's receipts, oldest first. Only real files with the receipt name shape, in a real (not linked) folder.
+function testsReceipts(sid) {
+  if (!sid) return [];
+  const dir = path.join(TESTS_ROOT, slug(sid));
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return [];
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => TESTS_FILE_RE.test(n)).sort().slice(-TESTS_KEEP); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    const file = path.join(dir, n);
+    try {
+      const fst = fs.lstatSync(file);
+      if (!fst.isFile() || fst.size > TESTS_RECEIPT_MAX) continue;
+      const r = testsReceiptOk(parseJson(fs.readFileSync(file, 'utf8')), sid);
+      if (r) out.push(r);
+    } catch { /* an unreadable receipt is passed over */ }
+  }
+  return out;
+}
+// A mutation-report.json beside the files the command names, else in its folder, else at the checkout's top.
+function testsReport(r) {
+  const words = r.command.split(/\s+/).filter(Boolean).slice(1).filter((w) => !w.startsWith('-') && /\.[A-Za-z0-9]{1,8}$/.test(w));
+  const dirs = [...words.map((w) => path.dirname(path.resolve(r.cwd, w))), r.cwd, ...(r.folder ? [r.folder] : [])];
+  for (const dir of dirs) {
+    if (!whereFolderAllowed(dir)) continue;
+    const file = path.join(dir, 'mutation-report.json');
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size > TESTS_REPORT_MAX) continue;
+    const rep = parseJson(safeRead(file));
+    if (rep && typeof rep === 'object' && Number.isInteger(rep.total) && Number.isInteger(rep.killed) && rep.total > 0 && rep.killed >= 0 && rep.killed <= rep.total) return { rep, dir };
+  }
+  return null;
+}
+function testsBreaks(found) {
+  if (!found) return ['  breaks caught: no deliberate breaks yet'];
+  const { rep, dir } = found;
+  let state = '';
+  const guard = path.join(dir, 'handoff-guard.mjs');
+  const st = fs.lstatSync(guard, { throwIfNoEntry: false });
+  if (st?.isFile() && typeof rep.guardSha256 === 'string' && /^[0-9a-f]{64}$/.test(rep.guardSha256)) {
+    try { state = testsSha(fs.readFileSync(guard)) === rep.guardSha256 ? ', on this code' : ', code changed since'; } catch { state = ''; }
+  }
+  const breaks = `  breaks caught: ${rep.killed} of ${rep.total}, ${rep.full === true ? 'full suite' : 'fast suite'}${state}`;
+  // "Still to write" only from the report's own named list; a list that does not add up is no list.
+  const surv = rep.survived;
+  let still;
+  if (!Array.isArray(surv) || rep.killed + surv.length !== rep.total) still = 'no list kept';
+  else {
+    const open = surv.filter((s) => !(s && s.explained === true));
+    if (open.some((s) => !s || typeof s.name !== 'string' || !testsName(s.name))) still = 'no list kept';
+    else if (open.length) still = `${open.length} break${open.length === 1 ? '' : 's'} got through: ${open.map((s) => testsName(s.name)).join('; ')}`;
+    else if (surv.length) still = `none listed; ${surv.length} explained as harmless`;
+    else still = `none listed; all ${rep.total} breaks were caught`;
+  }
+  return [breaks, `  still to write (known): ${still}`];
+}
+function testsFit(prefix, label, suffix, reserve) {
+  const room = TESTS_MAX_COLS - testsCps(prefix) - testsCps(suffix) - reserve;
+  const cps = [...label];
+  if (cps.length <= room) return `${prefix}${label}${suffix}`;
+  if (room >= 8) return `${prefix}${cps.slice(0, room - 1).join('')}…${suffix}`;
+  return `${prefix}${label}${suffix}`; // no room to shorten the label: testsCut cuts the whole line
+}
+function testsRunLine(r) {
+  const c = r.counts;
+  const base = (name) => path.posix.basename(String(name).replace(/\\/g, '/'));
+  const body = c
+    ? `${c.passed} of ${c.tests} passed${c.failed ? `, ${c.failed} failed` : ''}${c.skipped ? `, ${c.skipped} skipped` : ''}`
+    : `count unknown${r.load_failed ? (r.load_failed_name ? ` (${base(r.load_failed_name)} did not load)` : ' (a suite failed to run)') : ''}`;
+  return testsCut(`${testsFit('  ', r.label, `: ${body}, `, TESTS_STATE_ROOM)}${TESTS_STATE_TEXT[testsCodeState(r)]}`);
+}
+function testsSubLine(r) {
+  const parts = [];
+  const first = r.failed_names.find((n) => n !== r.load_failed_name);
+  if (first) parts.push(`first failed: ${first}`);
+  else if (Number.isInteger(r.exit) && r.exit !== 0 && !r.timed_out && !r.load_failed) parts.push(`exit code ${r.exit}`); // a file that did not load is the reason already given
+  else if (r.signal && !r.timed_out) parts.push(`stopped by ${r.signal}`);
+  if (r.timed_out) parts.push('stopped at the time limit');
+  return parts.length ? testsCut(`    ${parts.join('; ')}`) : '';
+}
+// The section, 1 to 5 lines of at most 76 columns: only this chat's runs; counts, names, breaks and the still-to-write
+// list each come from a file, never from a count of text.
+function testsLines(receipts) {
+  if (!receipts.length) return ['Tests: none run in this chat'];
+  const keyOf = (r) => `${foldCase(r.folder || r.cwd)}\0${r.command}`;
+  const latest = receipts[receipts.length - 1];
+  // Built this job: the latest run against the earliest run of the same command on committed code (nothing uncommitted).
+  let built = 'count unknown';
+  if (latest.counts) {
+    const base = receipts.find((r) => r !== latest && keyOf(r) === keyOf(latest) && r.counts && r.code && Object.keys(r.code.overlay).length === 0);
+    if (base) {
+      const d = latest.counts.tests - base.counts.tests;
+      built = d === 0 ? 'no new tests' : `${d > 0 ? '+' : ''}${d} test${Math.abs(d) === 1 ? '' : 's'}`;
+    }
+  }
+  const lines = [`Tests: ${receipts.length} run${receipts.length === 1 ? '' : 's'} in this chat, built this job: ${built}`];
+  const tail = testsBreaks(testsReport(latest));
+  const seen = new Set(), runs = [];
+  for (let i = receipts.length - 1; i >= 0 && runs.length < 2; i--) {
+    const k = keyOf(receipts[i]);
+    if (!seen.has(k)) { seen.add(k); runs.push(receipts[i]); }
+  }
+  const room = TESTS_MAX_LINES - 1 - tail.length;
+  let used = 0;
+  for (const r of runs) {
+    if (used >= room) break;
+    lines.push(testsRunLine(r)); used++;
+    const sub = testsSubLine(r);
+    if (sub && used < room) { lines.push(sub); used++; }
+  }
+  lines.push(...tail);
+  return lines.map(testsCut);
+}
+// The chat's session id: --session, else HANDOFF_GUARD_SESSION_ID, else (Claude Code) the id the host puts in the environment.
+function testsSession(given) {
+  const fromHost = HOST === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID : '';
+  const sid = String(given || process.env.HANDOFF_GUARD_SESSION_ID || fromHost || '');
+  return sid && sid.length <= 200 && !/[\x00-\x1f\x7f]/.test(sid) ? sid : '';
+}
+async function testMode(rest) {
+  whereLocalMs = WHERE_PRINT_MS;
+  const say = (text) => process.stderr.write(`handoff-guard test: ${text}\n`);
+  const refuse = (text) => { say(`${text}; nothing run`); process.exitCode = 2; };
+  const usage = 'usage: test [--session <id>] [--dir <folder>] -- <command>';
+  const cut = rest.indexOf('--');
+  if (cut < 0) return refuse(usage);
+  const opts = rest.slice(0, cut), words = rest.slice(cut + 1);
+  const given = {};
+  for (let i = 0; i < opts.length; i += 2) { // an option left without its value is refused by the !opts[i + 1] check
+    if ((opts[i] !== '--session' && opts[i] !== '--dir') || !opts[i + 1] || Object.hasOwn(given, opts[i])) return refuse(usage);
+    given[opts[i]] = opts[i + 1];
+  }
+  if (!words.length || words.some((w) => !w || /\s/.test(w))) return refuse(`${usage} (each word of the command is one argument, with no spaces in it)`);
+  const command = words.join(' ');
+  const why = verifyCommandAllowed(command);
+  if (why) return refuse(`"${scrub(command)}" is not allowed (${why})`);
+  const dir = path.resolve(given['--dir'] || process.cwd());
+  let isDir = false;
+  try { isDir = whereFolderAllowed(dir) && fs.statSync(dir).isDirectory(); } catch { isDir = false; }
+  if (!isDir) return refuse(`${dir} is not a folder this guard may run in`);
+  const sid = testsSession(given['--session']);
+  if (!sid) return refuse('no session id: pass --session <id> (the chat\'s session id)');
+  const launch = verifyLaunch(command, dir);
+  if (launch.skip) return refuse(`"${scrub(command)}" could not be started without a shell (${launch.skip})`);
+  const topOut = whereGit(dir, ['rev-parse', '--show-toplevel']);
+  const top = topOut.ok && topOut.out ? path.resolve(topOut.out) : '';
+  const start = top ? testsFingerprint(top, true) : null;
+  const startedMs = Date.now();
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT; // set when this runs inside a node test: the child would report to that parent, not print
+  const child = spawn(launch.command, launch.args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, env, detached: process.platform !== 'win32' });
+  const out = testsKeeper(), err = testsKeeper();
+  child.stdout.on('data', (b) => { process.stdout.write(b); out.write(b); });
+  child.stderr.on('data', (b) => { process.stderr.write(b); err.write(b); });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; testsKill(child); }, TESTS_TIMEOUT_MS);
+  const onSignal = (signal) => { testsKill(child); process.exit(signal === 'SIGINT' ? 130 : 143); };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  const result = await new Promise((resolve) => {
+    let finished = false, grace = null;
+    const done = (value) => { if (finished) return; finished = true; clearTimeout(grace); resolve(value); };
+    child.on('error', (error) => done({ error }));
+    // a grandchild holding the pipes open must not hold the run open: 2 s after the exit the output is cut off
+    child.on('exit', (code, signal) => { grace = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); done({ code, signal }); }, 2000); });
+    child.on('close', (code, signal) => done({ code, signal }));
+  });
+  clearTimeout(timer);
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
+  if (result.error) { say(`could not start "${scrub(command)}" (${scrub(result.error.message)}); no receipt saved`); process.exitCode = 1; return; }
+  const finishedMs = Date.now();
+  const end = top ? testsFingerprint(top, true) : null;
+  const parsed = testCounts(`${out.end()}\n${err.end()}`);
+  const receipt = {
+    v: 1, session_id: sid, folder: top, cwd: dir, repo: top ? path.basename(top) : '',
+    command, label: testsLabel(command), runner: parsed.runner, counts: parsed.counts, failed_names: parsed.failedNames,
+    load_failed: parsed.loadFailed, load_failed_name: parsed.loadFailedName,
+    exit: Number.isInteger(result.code) ? result.code : null, signal: result.signal || null, timed_out: timedOut,
+    started: new Date(startedMs).toISOString(), finished: new Date(finishedMs).toISOString(),
+    code: top ? testsChosenPrint(start, end) : null,
+  };
+  try {
+    testsWriteReceipt(sid, startedMs, receipt);
+    const c = parsed.counts;
+    say(`receipt saved: ${c ? `${c.passed} of ${c.tests} passed` : 'count unknown'}${timedOut ? ', stopped at the time limit' : ''}. Print the hand-off lines with: node ${SELF} tests${HOST_FLAG}`);
+  } catch (error) { say(`no receipt saved (${scrub(error.message)})`); process.exitCode = 1; return; }
+  const code = result.code;
+  process.exitCode = timedOut || result.signal || !Number.isInteger(code) ? 1 : code === 0 ? 0 : code > 0 && code < 256 ? code : 1;
+}
+function testsMode(rest) {
+  whereLocalMs = WHERE_PRINT_MS;
+  if (rest.length && (rest.length !== 2 || rest[0] !== '--session' || !rest[1])) {
+    process.stderr.write('handoff-guard tests: usage: tests [--session <id>] (nothing else is read); nothing printed\n'); process.exitCode = 2; return;
+  }
+  const sid = testsSession(rest[1]);
+  if (!sid) { process.stderr.write('handoff-guard tests: no session id: pass --session <id> (the chat\'s session id); nothing printed\n'); process.exitCode = 2; return; }
+  process.stdout.write(`${testsLines(testsReceipts(sid)).join('\n')}\n`);
+}
+// The gate's view of the typed section: `Tests:` lines and the indented lines under them, in the HANDOFF block.
+function testsSectionOf(recap) {
+  const body = handoffBodyLines(recap);
+  if (!body) return undefined;
+  const out = [];
+  let inside = false;
+  for (const line of body) {
+    if (/^Tests:/.test(line)) { out.push(line); inside = true; } else if (inside && /^[ \t]+\S/.test(line)) out.push(line);
+    else inside = false;
+  }
+  return out;
+}
+// missing (tests ran), missing-none (no tests ran, but the Files line names code), different (a typed line that is not the
+// printed one). A low count is never an issue. "code not checked" on either side (git too slow for the hook, say) leaves the
+// state out of the comparison; the label is cut the same way whatever the state.
+function testsIssueOf(recap, sid) {
+  const typed = testsSectionOf(recap);
+  if (typed === undefined) return null;
+  const receipts = testsReceipts(sid);
+  if (!typed.length) {
+    if (receipts.length) return { kind: 'missing' };
+    return filesFromRecap(recap).some((f) => TESTS_CODE_RE.test(f)) ? { kind: 'missing-none' } : null;
+  }
+  const want = testsLines(receipts);
+  for (let i = 0; i < Math.max(typed.length, want.length); i++) {
+    let t = typed[i], w = want[i];
+    if (t !== undefined && w !== undefined && (t.endsWith(', code not checked') || w.endsWith(', code not checked'))) { t = t.replace(TESTS_STATE_RE, ''); w = w.replace(TESTS_STATE_RE, ''); }
+    if (t !== w) return { kind: 'different', typed: t ?? '(no line)', want: w ?? '(no line)' };
+  }
+  return null;
+}
+function testsReason(issue) {
+  const how = `Run \`node ${SELF} tests${HOST_FLAG}\` (add \`--session <id>\` if it says it has no session id) and paste its lines unchanged directly after the Where section. Run tests through \`node ${SELF} test${HOST_FLAG} -- <command>\` so they count. If none ran, write \`Tests: none run in this chat\`.`;
+  const head = '[handoff-guard tests gate] ';
+  if (issue.kind === 'missing') return `${head}The HANDOFF block has no Tests section, but this chat ran tests. ${how}`;
+  if (issue.kind === 'missing-none') return `${head}The HANDOFF block has no Tests section, and its Files line names code. ${how}`;
+  return `${head}The Tests section differs from the test receipts.\n  typed: ${scrub(String(issue.typed)).slice(0, 200)}\n  want:  ${scrub(String(issue.want)).slice(0, 200)}\n${how}`;
+}
+// The note keeps the same fields.
+function testsForNote(sid) {
+  const receipts = testsReceipts(sid);
+  if (!receipts.length) return null;
+  return {
+    lines: testsLines(receipts),
+    runs: receipts.slice(-5).map((r) => ({ command: r.command, folder: r.folder, label: r.label, counts: r.counts, failed_names: r.failed_names, exit: r.exit, timed_out: r.timed_out, started: r.started, finished: r.finished, state: testsCodeState(r) })),
+  };
+}
+
+// ---- what `test` may run: a short allow table, started without a shell ----------------------------------------------
+// A command here runs the project's OWN tests and checks, so these rules decide what may be started and where. They assume
+// whoever types the command cannot also plant files in the folder; if they can, running the project's scripts already grants
+// what a script can do. Every command is split on whitespace and started as one program plus an argument list (shell: false),
+// so no shell ever expands, chains or redirects anything.
+const VERIFY_BAD_CHARS_RE = /[;&|`$<>(){}'"\\%^*?[\]~\r\n\0\v\f\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/; // also odd whitespace: the split below and a real argument parser must agree on what a word is
+const SCRIPT_NAME_RE = /^(?!-)[A-Za-z0-9_:.-]+$/; // a package script name: never a shell-meaningful token, never a leading dash a runner could read as a flag
+const RESERVED_RUN_SCRIPTS = new Set(['env']); // `npm run env` prints the whole environment (keys, tokens) to the output
+const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|json|node|wasm)$/i; // a token that names a loadable module: a runner executes it, a linter require()s it
+const SAFE_TOOL_FLAGS = new Set(['--run', '--watch', '--no-watch', '--noEmit', '--coverage', '--ci', '--silent', '--passWithNoTests', '--check', '--write', '--color', '--no-color', '--verbose']); // by flag NAME (before any `=`); anything else could load a module or redirect output
+// A path must stay inside the folder: no absolute path, drive letter, UNC head or `..` segment. Purely syntactic.
+const pathEscapesCwd = (t) => path.isAbsolute(t) || /^[A-Za-z]:/.test(t) || /^\\\\/.test(t) || t.split(/[\\/]/).includes('..');
+// A path-valued flag whose value (glued `--flag=val`, or short `-sVAL`) escapes. The spaced form leaves the value as its own token, which the positional check catches.
+const pathFlagEscapes = (t, pathFlags) => {
+  for (const f of pathFlags) {
+    if (t === f) continue;
+    let val = null;
+    if (t.startsWith(`${f}=`)) val = t.slice(f.length + 1);
+    else if (/^-[A-Za-z]$/.test(f) && t.startsWith(f) && t[f.length] !== '=') val = t.slice(f.length);
+    if (val) return pathEscapesCwd(val);
+  }
+  return false;
+};
+// null when allowed, otherwise the reason it is not.
+function verifyCommandAllowed(cmd) {
+  if (VERIFY_BAD_CHARS_RE.test(cmd)) return 'contains a shell metacharacter or quote';
+  const [bin, ...rest] = cmd.split(/\s+/).filter(Boolean);
+  const startsWithAny = (t, prefixes) => prefixes.some((p) => t.startsWith(p));
+  switch (bin) {
+    case 'npm': {
+      const subs = ['test', 't', 'run', 'run-script'];
+      if (!subs.includes(rest[0])) return `npm subcommand must be one of: ${subs.join(', ')} (no exec/x/install/ci/publish)`;
+      // Anything after the script is forwarded to the runner, and `--reporter=<path>` would make it load that module: the bare form only.
+      if (rest[0] === 'run' || rest[0] === 'run-script') {
+        if (!SCRIPT_NAME_RE.test(rest[1] || '')) return 'npm run needs a plain script name';
+        if (RESERVED_RUN_SCRIPTS.has(rest[1])) return 'npm run env is refused (the built-in env script prints the whole environment, secrets included)';
+        if (rest.length > 2) return 'npm run takes no arguments after the script name (they forward to the runner and can load a module)';
+      } else if (rest.length > 1) {
+        return 'npm test takes no arguments (a forwarded --reporter=/--require=<path> would load and run a module)';
+      }
+      return null;
+    }
+    case 'yarn':
+    case 'pnpm': {
+      const subs = ['test', 'run'];
+      if (!subs.includes(rest[0])) return `${bin} subcommand must be one of: ${subs.join(', ')} (no dlx/exec/add/install)`;
+      if (rest[0] === 'run') {
+        if (!SCRIPT_NAME_RE.test(rest[1] || '')) return `${bin} run needs a plain script name`;
+        if (RESERVED_RUN_SCRIPTS.has(rest[1])) return `${bin} run env is refused (it can print the whole environment, secrets included)`;
+        if (rest.length > 2) return `${bin} run takes no arguments after the script name (they forward to the runner and can load a module)`;
+      } else if (rest.length > 1) {
+        return `${bin} test takes no arguments (a forwarded --reporter=/--require=<path> would load and run a module)`;
+      }
+      return null;
+    }
+    case 'npx': {
+      // Every allowed package loads whatever it is pointed at, so this is an allow list, not a blacklist of flags.
+      const RUNNERS = ['vitest', 'jest', 'mocha', 'playwright']; // execute a positional test file
+      const LINTERS = ['tsc', 'prettier', 'eslint'];             // read targets, but carry code-loading flags
+      const packages = [...RUNNERS, ...LINTERS];
+      if (!packages.includes(rest[0])) return `npx package must be one of: ${packages.join(', ')}`;
+      const pkg = rest[0];
+      for (const t of rest.slice(1)) {
+        if (CODE_EXT_RE.test(t)) return 'npx argument may not name a loadable module (code/data extension)';
+        if (t.startsWith('@')) return 'npx argument may not be a @response-file (it hides flags from the allow-check)';
+        if (t.startsWith('-')) {
+          if (!SAFE_TOOL_FLAGS.has(t.split('=')[0])) return `npx flag not allowed: ${t.split('=')[0]}`;
+        } else if (RUNNERS.includes(pkg)) {
+          if (/[\\/]/.test(t) || pathEscapesCwd(t)) return 'npx test-runner may not be pointed at a path (it would load and run that module)'; // a bare in-folder name is a test-name filter
+        } else if (pathEscapesCwd(t)) {
+          return `npx linter path may not escape the working directory: ${t}`; // a linter target is read, not run: an in-folder path is fine
+        }
+      }
+      return null;
+    }
+    case 'node': {
+      const isScriptPath = (t) => Boolean(t) && !t.startsWith('-') && /\.(mjs|cjs|js)$/.test(t);
+      const validForm = rest[0] === '--test' || (rest[0] === '--check' && isScriptPath(rest[1])) || isScriptPath(rest[0]);
+      if (!validForm) return 'node needs --test, --check <file>, or a .js/.mjs/.cjs path (no -e/-p/--eval/-r/--import/--env-file)';
+      const escaping = rest.find((t) => !t.startsWith('-') && pathEscapesCwd(t));
+      if (escaping) return `node path may not escape the working directory: ${escaping}`;
+      const okFlags = ['--test', '--test-only', '--test-force-exit', '--check'];
+      const okFlagPrefixes = ['--test-name-pattern=', '--test-concurrency='];
+      const TEST_REPORTER_NAMES = ['tap', 'spec', 'dot', 'junit', 'lcov']; // any other --test-reporter value is a module node would load and run
+      // In the bare `node <script> …` form every later word is the SCRIPT's own argument: node reads its own options
+      // only BEFORE the script path, so `node mutate.mjs --jobs 4 --require ./x.cjs` hands all four words to
+      // mutate.mjs and node loads nothing. That form has no node options at all (rest[0] is the script), so only the
+      // --test and --check forms are scanned. (Before this, the scan read every word, so `node mutate.mjs --jobs 4`
+      // was refused as "node flag not allowed: --jobs".) The path check above still reads every word.
+      const nodeOwnWords = isScriptPath(rest[0]) ? [] : rest;
+      const badFlag = nodeOwnWords.find((t) => {
+        if (!t.startsWith('-')) return false;
+        if (okFlags.includes(t) || startsWithAny(t, okFlagPrefixes)) return false;
+        if (t.startsWith('--test-reporter=')) return !TEST_REPORTER_NAMES.includes(t.slice('--test-reporter='.length));
+        return true;
+      });
+      if (badFlag) return `node flag not allowed: ${badFlag}`;
+      return null;
+    }
+    case 'git': {
+      // Read-only subcommands only (`branch` creates and deletes). Before the subcommand, -c/-C can never reach this point.
+      const subs = ['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'describe'];
+      if (!subs.includes(rest[0])) return `git subcommand must be one of: ${subs.join(', ')} (no branch/-c/--exec-path)`;
+      const bannedExact = ['-o'];
+      const bannedPrefixes = ['--output', '--exec-path', '--ext-diff', '--textconv', '--git-dir', '--work-tree', '--config-env', '--upload-pack', '--receive-pack'];
+      if (rest.some((t) => bannedExact.includes(t) || startsWithAny(t, bannedPrefixes))) return 'git flag not allowed';
+      // git's orderfile option opens a file: the short glued `-O<path>` (git's only spelling) and any long abbreviation must stay inside the folder.
+      const gitOrderfileEscape = (t) => {
+        if (t.startsWith('-O') && t.length > 2) return pathEscapesCwd(t.slice(2));
+        const eq = t.indexOf('=');
+        if (eq < 4) return false;
+        return '--orderfile'.startsWith(t.slice(0, eq)) && pathEscapesCwd(t.slice(eq + 1));
+      };
+      if (rest.slice(1).some(gitOrderfileEscape)) return 'git orderfile path may not escape the working directory';
+      // A `..` pathspec leaves the folder; `rev:path` and `:path` read any tracked file in the repo. A refname holds no ':'.
+      if (rest.slice(1).some((t) => !t.startsWith('-') && (t.includes(':') || pathEscapesCwd(t)))) return 'git positional may not use rev:path or escape the working directory';
+      return null;
+    }
+    case 'pytest': {
+      // -p loads a plugin, -c reads a config file, -o overrides an ini key; each also has a glued form (-pEVIL), so these are prefix bans.
+      const bannedPrefixes = ['-p', '-c', '-o', '--basetemp', '--override-ini'];
+      if (rest.some((t) => startsWithAny(t, bannedPrefixes))) return 'pytest flag not allowed';
+      const escaping = rest.find((t) => !t.startsWith('-') && pathEscapesCwd(t));
+      if (escaping) return `pytest path may not escape the working directory: ${escaping}`;
+      // Any `--flag=value` whose value leaves the folder (--rootdir, --junitxml, --log-file, ...): closed by default, not one flag at a time.
+      const ptGlued = rest.find((t) => t.startsWith('-') && t.includes('=') && pathEscapesCwd(t.slice(t.indexOf('=') + 1)));
+      if (ptGlued) return `pytest path may not escape the working directory: ${ptGlued}`;
+      return null;
+    }
+    case 'python':
+    case 'python3': {
+      const isModuleForm = rest[0] === '-m' && ['pytest', 'unittest'].includes(rest[1]);
+      const isPathForm = Boolean(rest[0]) && !rest[0].startsWith('-') && rest[0].endsWith('.py');
+      if (!isModuleForm && !isPathForm) return `${bin} needs -m pytest, -m unittest, or a .py path`;
+      if (isPathForm && pathEscapesCwd(rest[0])) return `${bin} path may not escape the working directory: ${rest[0]}`;
+      const rest2 = rest.slice(isModuleForm ? 2 : 1);
+      if (rest2.some((t) => t === '-c' || t === '-m' || t === '-i')) return `${bin} flag not allowed after the command form`;
+      if (isModuleForm) {
+        const escaping = rest2.find((t) => !t.startsWith('-') && pathEscapesCwd(t));
+        if (escaping) return `${bin} path may not escape the working directory: ${escaping}`;
+      }
+      if (isModuleForm && rest[1] === 'unittest') { // discover's directory flags, in their glued forms
+        const utGlued = rest2.find((t) => t.startsWith('-') && pathFlagEscapes(t, ['-s', '--start-directory', '-t', '--top-level-directory']));
+        if (utGlued) return `${bin} unittest path may not escape the working directory: ${utGlued}`;
+      }
+      if (isModuleForm && rest[1] === 'pytest') { // the same pytest as the bare binary: the same rules
+        if (rest2.some((t) => startsWithAny(t, ['-p', '-c', '-o', '--basetemp', '--override-ini']))) return 'pytest flag not allowed';
+        const ptGlued = rest2.find((t) => t.startsWith('-') && t.includes('=') && pathEscapesCwd(t.slice(t.indexOf('=') + 1)));
+        if (ptGlued) return `pytest path may not escape the working directory: ${ptGlued}`;
+      }
+      return null;
+    }
+    case 'go': {
+      if (!['test', 'vet'].includes(rest[0])) return 'go subcommand must be test or vet';
+      // Flags that write an artefact or run another program. -c is exact (not -count/-cover/-cpu); the rest are prefixes (-o also covers -outputdir and -overlay).
+      const bannedExact = ['-c', '-C'];
+      const bannedPrefixes = ['-o', '-exec', '-toolexec', '-vettool', '-ldflags', '-gcflags', '-asmflags'];
+      if (rest.some((t) => bannedExact.includes(t) || startsWithAny(t, bannedPrefixes))) return 'go flag not allowed';
+      const escaping = rest.slice(1).find((t) => !t.startsWith('-') && pathEscapesCwd(t)); // `./...`, `./pkg` and dotted import paths stay inside
+      if (escaping) return `go package may not escape the working directory: ${escaping}`;
+      const GO_PATH_FLAGS = ['-modfile', '-pkgdir', '-coverprofile', '-cpuprofile', '-memprofile', '-blockprofile', '-mutexprofile', '-trace'];
+      const goGlued = rest.slice(1).find((t) => t.startsWith('-') && pathFlagEscapes(t, GO_PATH_FLAGS));
+      if (goGlued) return `go flag value may not escape the working directory: ${goGlued}`;
+      return null;
+    }
+    case 'cargo': {
+      if (!['test', 'check', 'clippy'].includes(rest[0])) return 'cargo subcommand must be test, check, or clippy';
+      // Another manifest or target folder would run that crate's build.rs; --config and -Z inject build settings.
+      const bannedPrefixes = ['--config', '-Z', '--manifest-path', '--target-dir', '--out-dir'];
+      if (rest.some((t) => startsWithAny(t, bannedPrefixes))) return 'cargo flag not allowed';
+      const cgGlued = rest.find((t) => t.startsWith('-') && t.includes('=') && pathEscapesCwd(t.slice(t.indexOf('=') + 1)));
+      if (cgGlued) return `cargo path may not escape the working directory: ${cgGlued}`;
+      return null;
+    }
+    case 'tsc': {
+      // Gated exactly like `npx tsc`: a file would be compiled and written beside itself, --outDir writes anywhere, @opts hides flags.
+      for (const t of rest) {
+        if (CODE_EXT_RE.test(t)) return 'tsc argument may not name a file (it would compile and write output)';
+        if (t.startsWith('@')) return 'tsc argument may not be a @response-file (it hides flags from the allow-check)';
+        if (t.startsWith('-')) {
+          if (!SAFE_TOOL_FLAGS.has(t.split('=')[0])) return `tsc flag not allowed: ${t.split('=')[0]}`;
+        } else if (pathEscapesCwd(t)) {
+          return `tsc path may not escape the working directory: ${t}`;
+        }
+      }
+      return null;
+    }
+    default:
+      return `"${bin || cmd}" is not on the allow table`;
+  }
+}
+// How an allowed command is started, with no shell. On Windows npm, npx, yarn, pnpm and tsc are `.cmd` shims, which Node
+// refuses to start without a shell; they are started through the JavaScript file the shim itself runs, with node. git, pytest,
+// python, python3, go and cargo are real programs found on PATH. Anything not found is skipped, never run through a shell.
+const VERIFY_JS_ENTRIES = {
+  npm: [['node_modules', 'npm', 'bin', 'npm-cli.js']],
+  npx: [['node_modules', 'npm', 'bin', 'npx-cli.js']],
+  yarn: [['node_modules', 'yarn', 'bin', 'yarn.js'], ['node_modules', 'corepack', 'dist', 'yarn.js']],
+  pnpm: [['node_modules', 'pnpm', 'bin', 'pnpm.cjs'], ['node_modules', 'corepack', 'dist', 'pnpm.js']],
+  tsc: [['node_modules', 'typescript', 'bin', 'tsc']],
+};
+const VERIFY_REAL_EXES = new Set(['git', 'pytest', 'python', 'python3', 'go', 'cargo']);
+const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+function headOf(file, bytes) {
+  let fd = null;
+  try { fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(bytes); const n = fs.readSync(fd, buf, 0, bytes, 0); return buf.toString('utf8', 0, n); } catch { return ''; } finally { if (fd !== null) fs.closeSync(fd); }
+}
+function resolveVerifyJsEntry(bin, cwd) {
+  const entries = VERIFY_JS_ENTRIES[bin] || [];
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const roots = [];
+  if (bin === 'tsc') roots.push(cwd); // the project's own TypeScript first
+  for (const dir of pathDirs) roots.push(dir, path.join(dir, '..', 'lib')); // <dir>/node_modules/... (Windows) and <prefix>/lib/node_modules/... (POSIX)
+  roots.push(path.dirname(process.execPath), path.join(path.dirname(process.execPath), '..', 'lib'));
+  for (const root of roots) for (const entry of entries) { const cand = path.join(root, ...entry); if (isFile(cand)) return cand; }
+  if (process.platform !== 'win32') { // POSIX: the `npm` on PATH is often a symlink to the JavaScript entry itself
+    for (const dir of pathDirs) {
+      const cand = path.join(dir, bin);
+      if (!isFile(cand)) continue;
+      try { const real = fs.realpathSync(cand); if (/\.[cm]?js$/.test(real) || /^#!.*\bnode\b/.test(headOf(real, 200))) return real; } catch { /* dangling */ }
+    }
+  }
+  return null;
+}
+function verifyLaunch(cmd, cwd) {
+  const [bin, ...rest] = String(cmd || '').split(/\s+/).filter(Boolean); // the SAME split verifyCommandAllowed reasoned over
+  if (bin === 'node') return { command: process.execPath, args: rest, shell: false };
+  if (VERIFY_JS_ENTRIES[bin]) {
+    const entry = resolveVerifyJsEntry(bin, cwd);
+    if (!entry) return { skip: `${bin}'s JavaScript entry was not found beside any PATH dir, its ../lib, node's own dir${bin === 'tsc' ? ' or ./node_modules' : ''}; no shell is used, so a .cmd shim cannot stand in` };
+    return { command: process.execPath, args: [entry, ...rest], shell: false };
+  }
+  if (VERIFY_REAL_EXES.has(bin)) {
+    const exe = resolveExeOnPath(bin);
+    if (!exe) return { skip: `${bin} was not found as a real program on PATH; no shell is used, so no shim or alias can stand in` };
+    return { command: exe, args: rest, shell: false };
+  }
+  return { skip: `"${bin || cmd}" has no launcher` }; // unreachable after verifyCommandAllowed: the fail-closed default
+}
+
 // HANDOFF_GUARD_IMPORT=1 lets the tests import the functions below without running a mode. A hook never sets it, and
 // whatever could set it could already set HANDOFF_GUARD_DISABLE, so it is no new way to turn the guard off.
-export { whereWrap, whereFolderAllowed, whereHopsAllowed, whereGit, WHERE_GATE_MS, WHERE_PRINT_MS, WHERE_LOOKUP_MS };
+export { whereWrap, whereFolderAllowed, whereHopsAllowed, whereGit, WHERE_GATE_MS, WHERE_PRINT_MS, WHERE_LOOKUP_MS,
+  testCounts, testsLines, testsCodeState, testsFingerprint, testsIssueOf, testsSectionOf, testsLabel, testsReceipts, testsKeeper, testsChosenPrint, testsValidCode,
+  TESTS_MAX_COLS, TESTS_CODE_RE, verifyCommandAllowed, verifyLaunch };
 if (process.env.HANDOFF_GUARD_IMPORT !== '1') try {
   const [mode, ...rest] = ARGS;
   const modes = { stop, 'complete-check': completeCheck, 'session-start': sessionStart, prompt, pretool, posttool, compacted, statusline };
-  const commands = { takeover, 'resume-here': resumeHere, notes, list, where: whereMode };
-  if (commands[mode]) commands[mode](rest);
+  const commands = { takeover, 'resume-here': resumeHere, notes, list, where: whereMode, test: testMode, tests: testsMode };
+  if (commands[mode]) await commands[mode](rest);
   else if (modes[mode]) modes[mode](readStdin(), rest);
   else process.stderr.write(`usage: handoff-guard.mjs <${[...Object.keys(modes), ...Object.keys(commands)].join('|')}> [--host codex|grok]\n`);
 } catch (err) {
