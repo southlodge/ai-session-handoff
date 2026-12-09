@@ -67,6 +67,10 @@ All notable changes to this project are recorded here. The format follows
   it out of the count, so it is measured by a run on Windows.
 - The tests remove their temporary folders when they finish, and the mutation run gives each copy its own
   temporary folder and removes it with the copy. Before, a long run could fill the disk.
+- The Where line says "not on a GitHub branch" where it said "not on GitHub yet". GitHub can delete a branch once
+  its pull request is squash-merged, and the old words then read as "never pushed" while the work was on the main
+  branch. The fact behind the words is the same as before: whether a branch of that name on GitHub holds the
+  commit.
 - 169 tests (was 75) and 262 mutations (was 103).
 
 ### Fixed
